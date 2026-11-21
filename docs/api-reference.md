@@ -3106,6 +3106,12 @@ export declare function predictSafeAddress(
 
 ```ts
 export interface ProviderConfiguration {
+  walletServiceRefillLimits?: {
+    network: ProviderNetwork;
+    applicationId: string;
+    maximumCostWei: string;
+    executorBalanceWei?: string;
+  }[];
   uniswapXOrders?: {
     enabled: boolean;
     policy: import('../orders/uniswapx-v3.js').UniswapXOrderPolicy;

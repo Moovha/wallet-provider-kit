@@ -462,6 +462,20 @@ it('starts and restarts one configured instance with independent disabled networ
   input.backend.vaultDirectory = join(directory, 'vault');
   await mkdir(input.backend.vaultDirectory, { mode: 0o700 });
   const config = validateProviderConfiguration(input);
+  const refillLimit = {
+    network: 'ethereum',
+    applicationId: 'a'.repeat(64),
+    maximumCostWei: '1050000000000000',
+  };
+  for (const walletServiceRefillLimits of [
+    [refillLimit, { ...refillLimit, maximumCostWei: '1' }],
+    [{ ...refillLimit, maximumCostWei: '0' }],
+    [{ ...refillLimit, executorBalanceWei: '1050000000000001' }],
+    [{ ...refillLimit, maximumCostWei: '9'.repeat(78) }],
+  ])
+    expect(() =>
+      validateProviderConfiguration({ ...input, walletServiceRefillLimits }),
+    ).toThrow();
   expect(networkConfigurations(config)[1].activation.enabled).toBe(false);
   expect(() =>
     validateProviderConfiguration({
@@ -482,6 +496,11 @@ it('starts and restarts one configured instance with independent disabled networ
     .spyOn(globalThis, 'fetch')
     .mockRejectedValue(Error('Offline only'));
   for (let i = 0; i < 2; i++) {
+    if (i === 1)
+      config.walletServiceRefillLimits = validateProviderConfiguration({
+        ...input,
+        walletServiceRefillLimits: [refillLimit],
+      }).walletServiceRefillLimits;
     const app = await createConfiguredProvider(config, directory);
     try {
       const response = await app.inject({ url: '/v1/networks' });

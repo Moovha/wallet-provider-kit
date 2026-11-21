@@ -804,6 +804,45 @@ it.each([
   },
 );
 
+it('uses an application refill limit only for ready balance-funded services', async () => {
+  const t = await bootstrap('1000000000000000000');
+  t.config.safeWallet!.maximumSetupCostWei = '2000000';
+  t.config.walletServiceRefillLimits = [
+    {
+      network: 'base-sepolia',
+      applicationId: t.applicationId,
+      maximumCostWei: '3000000',
+      executorBalanceWei: '2000000',
+    },
+  ];
+  await t.runtime.prepareFundingAddress(t.f.operatorContext, t.applicationId);
+  const internal = t.runtime as unknown as {
+    infrastructureCostLimit(
+      infrastructure: NonNullable<Awaited<ReturnType<typeof t.stored>>>,
+      balanceFunded: boolean,
+      refill: boolean,
+    ): bigint;
+  };
+  const infrastructure = (await t.stored())!;
+  expect(internal.infrastructureCostLimit(infrastructure, true, true)).toBe(
+    2000000n,
+  );
+  const ready = {
+    ...infrastructure,
+    setup: { phase: 'ready' as const, updated_at: new Date().toISOString() },
+  };
+  expect(internal.infrastructureCostLimit(ready, true, true)).toBe(3000000n);
+  expect(internal.infrastructureCostLimit(ready, false, true)).toBe(2000000n);
+  expect(internal.infrastructureCostLimit(ready, true, false)).toBe(2000000n);
+  expect(
+    internal.infrastructureCostLimit(
+      { ...ready, applicationId: 'b'.repeat(64) },
+      true,
+      true,
+    ),
+  ).toBe(2000000n);
+});
+
 it('estimates composed calls up to accepted gas terms and uses the buffered estimate for execution', async () => {
   const t = await bootstrap('1');
   await t.runtime

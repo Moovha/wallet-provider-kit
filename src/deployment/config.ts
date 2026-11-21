@@ -29,6 +29,12 @@ export interface SecretReference {
   env: string;
 }
 export interface ProviderConfiguration {
+  walletServiceRefillLimits?: {
+    network: ProviderNetwork;
+    applicationId: string;
+    maximumCostWei: string;
+    executorBalanceWei?: string;
+  }[];
   uniswapXOrders?: {
     enabled: boolean;
     policy: import('../orders/uniswapx-v3.js').UniswapXOrderPolicy;
@@ -147,6 +153,23 @@ export function validateProviderConfiguration(
       }),
     );
   const config = structuredClone(input) as unknown as ProviderConfiguration;
+  const refillLimits = config.walletServiceRefillLimits ?? [];
+  if (
+    new Set(
+      refillLimits.map(
+        ({ network, applicationId }) => network + ':' + applicationId,
+      ),
+    ).size !== refillLimits.length ||
+    refillLimits.some(
+      ({ maximumCostWei, executorBalanceWei }) =>
+        BigInt(maximumCostWei) >= 2n ** 256n ||
+        (executorBalanceWei !== undefined &&
+          BigInt(executorBalanceWei) > BigInt(maximumCostWei)),
+    )
+  )
+    throw new ConfigurationError([
+      '/walletServiceRefillLimits: each application and network pair needs a unique, bounded wei limit',
+    ]);
   try {
     assertSafeWalletConfiguration(config);
     for (const candidate of networkConfigurations(config))

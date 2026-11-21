@@ -34,6 +34,7 @@ import {
 } from '../provisioning/recovery.js';
 import {
   applyEstimatedUserOperationGas,
+  boundEstimateCallGas,
   readUserOperationGasEstimate,
   userOperationGasCeilings,
 } from './estimated-gas.js';
@@ -815,6 +816,30 @@ export class SafeWalletRuntime {
       };
     });
   }
+  private refillLimit(
+    infrastructure: SafeWalletInfrastructure,
+    balanceFunded: boolean,
+  ) {
+    if (balanceFunded && infrastructure.setup?.phase === 'ready')
+      return this.config.walletServiceRefillLimits?.find(
+        ({ network, applicationId }) =>
+          network === this.network.name &&
+          applicationId === infrastructure.applicationId,
+      );
+  }
+
+  private infrastructureCostLimit(
+    infrastructure: SafeWalletInfrastructure,
+    balanceFunded: boolean,
+    refill: boolean,
+  ): bigint {
+    return BigInt(
+      (refill
+        ? this.refillLimit(infrastructure, balanceFunded)?.maximumCostWei
+        : undefined) ?? this.config.safeWallet!.maximumSetupCostWei,
+    );
+  }
+
   private async dispatchSetup(
     applicationId: string,
     purpose: string,
@@ -840,13 +865,19 @@ export class SafeWalletRuntime {
         gas * BigInt(fees.maxFeePerGas) +
         BigInt(transaction.value) +
         BigInt(sponsorshipGas(agreement).l1FeeReserveWei);
+      const isRefill =
+        purpose.startsWith('paymaster-deposit-') ||
+        purpose.startsWith('bundler-working-balance-');
+      const balanceFunded = agreement.funding_mode === 'balance';
+      const limitWei = this.infrastructureCostLimit(
+        infra,
+        balanceFunded,
+        isRefill,
+      );
       const spent = infra.transactions
         .filter((t) => agreement.funding_mode !== 'balance' || !t.included)
         .reduce((sum, t) => sum + BigInt(t.maximumCostWei), 0n);
-      if (
-        spent + reserved >
-        BigInt(this.config.safeWallet!.maximumSetupCostWei)
-      )
+      if (spent + reserved > limitWei)
         throw new InfrastructureFundingUnavailable('limit-reached');
       const inflight = infra.transactions.filter((t) => !t.included);
       const limit = agreement.maximum_in_flight_per_sponsor ?? 10;
@@ -923,7 +954,7 @@ export class SafeWalletRuntime {
             .filter((t) => agreement.funding_mode !== 'balance' || !t.included)
             .reduce((sum, t) => sum + BigInt(t.maximumCostWei), 0n) +
             reserved >
-          BigInt(this.config.safeWallet!.maximumSetupCostWei)
+          this.infrastructureCostLimit(current, balanceFunded, isRefill)
         )
           deny();
         const pendingTransactions = current.transactions.filter(
@@ -1372,8 +1403,14 @@ export class SafeWalletRuntime {
       ),
     );
     const target = BigInt(this.config.safeWallet!.paymasterDepositWei);
-    const executorTarget = BigInt(this.config.safeWallet!.executorBalanceWei);
+    const agreement = await this.agreement(applicationId);
     const allocation = this.config.safeWallet!.fundingAllocation;
+    const executorTarget = BigInt(
+      (allocation
+        ? undefined
+        : this.refillLimit(infrastructure, agreement.funding_mode === 'balance')
+            ?.executorBalanceWei) ?? this.config.safeWallet!.executorBalanceWei,
+    );
     const watermark = force ? 10000 : fundingLowWatermarkBps;
     this.fundingMonitor?.observed(applicationId, {
       deposit,
@@ -1391,9 +1428,12 @@ export class SafeWalletRuntime {
       infrastructure.fundingAddress,
       'pending',
     ]);
-    const agreement = await this.agreement(applicationId);
     const remaining =
-      BigInt(this.config.safeWallet!.maximumSetupCostWei) -
+      this.infrastructureCostLimit(
+        infrastructure,
+        agreement.funding_mode === 'balance',
+        true,
+      ) -
       infrastructure.transactions
         .filter((t) => agreement.funding_mode !== 'balance' || !t.included)
         .reduce((sum, t) => sum + BigInt(t.maximumCostWei), 0n);
@@ -2633,6 +2673,23 @@ export class SafeWalletRuntime {
         const maximumTotalGas =
           accepted.gas_limits?.gas_limit ?? maximumSponsorGasLimit().toString();
         const ceilings = userOperationGasCeilings(maximumTotalGas);
+        const maximumCostWei =
+          accepted.maximum_transaction_fee_wei ??
+          accepted.maximum_gas_budget_wei ??
+          deny();
+        const { l1FeeReserveWei } = sponsorshipGas(accepted);
+        const probe = boundEstimateCallGas(
+          {
+            ...operation,
+            callGasLimit: ceilings.callGasLimit,
+            paymaster: infra.paymaster!.address,
+            paymasterData,
+            paymasterVerificationGasLimit: '0x186a0',
+            paymasterPostOpGasLimit: '0xc350',
+          },
+          BigInt(maximumCostWei),
+          BigInt(l1FeeReserveWei),
+        );
         const id = randomUUID();
         const response = await this.transport(applicationId)(bundler.url, {
           method: 'POST',
@@ -2644,18 +2701,7 @@ export class SafeWalletRuntime {
             jsonrpc: '2.0',
             id,
             method: 'eth_estimateUserOperationGas',
-            params: [
-              {
-                ...operation,
-                callGasLimit: ceilings.callGasLimit,
-                paymaster: infra.paymaster!.address,
-                paymasterData,
-                paymasterVerificationGasLimit: '0x186a0',
-                paymasterPostOpGasLimit: '0xc350',
-                signature,
-              },
-              this.domain.entryPoint,
-            ],
+            params: [{ ...probe, signature }, this.domain.entryPoint],
           }),
           signal: AbortSignal.timeout(15000),
         });
@@ -2681,11 +2727,8 @@ export class SafeWalletRuntime {
           maximumTotalGas,
           150000n,
           {
-            maximumCostWei:
-              accepted.maximum_transaction_fee_wei ??
-              accepted.maximum_gas_budget_wei ??
-              deny(),
-            l1FeeReserveWei: sponsorshipGas(accepted).l1FeeReserveWei,
+            maximumCostWei,
+            l1FeeReserveWei,
           },
         );
       },

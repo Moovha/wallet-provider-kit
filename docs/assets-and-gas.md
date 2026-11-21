@@ -197,6 +197,17 @@ not balances used to approve spending. Balance-funded admission retains its fres
 fixed-block snapshot, pending-operation reservations, current authority and fee
 limits. If an admission-triggered refill fails, the request fails closed.
 
+The provider operator can set a refill budget in the installation configuration
+using `walletServiceRefillLimits`. Each entry specifies a `network`, the exact
+`applicationId` from application administration, and `maximumCostWei` as a
+positive decimal string. The budget applies to already prepared, balance-funded
+services and includes the principal, fee reservation and pending infrastructure
+transactions. Changes preserve wallet consent and pending wallet authority.
+An optional `executorBalanceWei` sets the working balance per executor for
+fixed-target services. The ceiling still covers the aggregate refill.
+Initial infrastructure setup and wallet deployment use the setup ceiling.
+The application's accepted operation fee and pending-cost limits still apply.
+
 After sending ETH to an application's funding address, an authorized operator can
 run the existing `POST /v1/provider/applications/:applicationId/wallet-services`
 setup action to reconcile immediately. It verifies the current agreements and

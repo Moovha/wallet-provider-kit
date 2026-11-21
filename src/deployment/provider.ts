@@ -114,7 +114,14 @@ export async function createConfiguredProvider(
     };
     const configurations = networkConfigurations(config);
     const networkSetRevision =
-      configurations.length > 1 ? fingerprint(configurations) : undefined;
+      configurations.length > 1
+        ? fingerprint(
+            configurations.map(
+              ({ walletServiceRefillLimits: _refillLimits, ...authority }) =>
+                authority,
+            ),
+          )
+        : undefined;
     for (const [index, networkConfig] of configurations.entries()) {
       const scoped =
         index === 0

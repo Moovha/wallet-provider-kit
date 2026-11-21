@@ -24,6 +24,35 @@ export function userOperationGasCeilings(
     preVerificationGas: limit,
   };
 }
+/** Size the unsigned probe so its prefund remains within the accepted fee budget. */
+export function boundEstimateCallGas(
+  operation: UserOperationV07,
+  maximumCostWei: bigint,
+  l1FeeReserveWei: bigint,
+): UserOperationV07 {
+  const price = BigInt(operation.maxFeePerGas);
+  const otherGas =
+    BigInt(operation.verificationGasLimit) +
+    BigInt(operation.preVerificationGas) +
+    BigInt(operation.paymasterVerificationGasLimit ?? '0x0') +
+    BigInt(operation.paymasterPostOpGasLimit ?? '0x0');
+  if (price <= 0n || maximumCostWei <= l1FeeReserveWei)
+    throw new WalletProviderError('wallet_authorization_denied');
+  const feeGas = (maximumCostWei - l1FeeReserveWei) / price;
+  const protocolGas = maximumSponsorGasLimit();
+  const available = (feeGas < protocolGas ? feeGas : protocolGas) - otherGas;
+  if (available <= 0n)
+    throw new WalletProviderError(
+      'wallet_provider_unavailable',
+      'not_dispatched',
+    );
+  const declared = BigInt(operation.callGasLimit);
+  return {
+    ...operation,
+    callGasLimit: toQuantity(available < declared ? available : declared),
+  };
+}
+
 /** Buffer estimates within per-field ceilings and the accepted total, including paymaster gas. */
 export function applyEstimatedUserOperationGas(
   operation: UserOperationV07,
