@@ -12,6 +12,7 @@ import {
   putRecord,
 } from '../onboarding/records.js';
 import { failureOrigin } from './failure-origin.js';
+import { batchRetryDelayMs, batchRetryNotBefore } from './retry-schedule.js';
 import { WalletProviderError } from '../domain/signing.js';
 import { NetworkFeeLimitError } from '../execution/network-fees.js';
 import { waitForObservation } from '../execution/read-observation.js';
@@ -834,7 +835,7 @@ export class UserOperationWalletCallsDriver implements WalletCallsDriver {
           head.entry.stage === 'awaiting-signatures' &&
           Date.parse(head.entry.expiresAt) > Date.now()
         ) &&
-        (this.stopped || (this.retryAt.get(head.entry.id) ?? 0) <= Date.now()),
+        (this.stopped || this.retryNotBefore(head.entry) <= Date.now()),
     );
     const limit = Math.max(
       0,
@@ -847,6 +848,16 @@ export class UserOperationWalletCallsDriver implements WalletCallsDriver {
     this.cursor = available.length
       ? (this.cursor + selected.length) % available.length
       : 0;
+    if (!selected.length && !this.stopped) {
+      const next = heads
+        .filter(
+          ({ entry }) => !this.lanes.has(entry.metadata.sender.toLowerCase()),
+        )
+        .map(({ entry }) => this.retryNotBefore(entry))
+        .filter((at) => at > Date.now());
+      if (next.length)
+        this.schedule(Math.max(0, Math.min(...next) - Date.now()));
+    }
     const work = selected.map(({ entry, predecessor }) => {
       const lane = entry.metadata.sender.toLowerCase();
       const existing = this.lanes.get(lane);
@@ -870,23 +881,29 @@ export class UserOperationWalletCallsDriver implements WalletCallsDriver {
               : error instanceof WalletProviderError
                 ? error.code
                 : 'wallet_execution_unavailable';
-          await this.actions.onboarding.store.transaction((state) => {
-            const current =
-              getRecord(state, 'userOperationBatches', entry.id) ?? deny();
-            if (
-              current.configurationHash !== this.configurationHash ||
-              getRecord(state, 'deploymentBindings', 'service-v1')
-                ?.activeRevision !== this.actions.revision
-            )
-              deny();
-            const origin = failureOrigin(error);
-            current.lastFailure = {
-              code,
-              at: new Date().toISOString(),
-              ...(origin ? { origin } : {}),
-            };
-            current.retryCount = (current.retryCount ?? 0) + 1;
-          });
+          const delay = await this.actions.onboarding.store.transaction(
+            (state) => {
+              const current =
+                getRecord(state, 'userOperationBatches', entry.id) ?? deny();
+              if (
+                current.configurationHash !== this.configurationHash ||
+                getRecord(state, 'deploymentBindings', 'service-v1')
+                  ?.activeRevision !== this.actions.revision
+              )
+                deny();
+              const origin = failureOrigin(error);
+              current.lastFailure = {
+                code,
+                at: new Date().toISOString(),
+                ...(origin ? { origin } : {}),
+              };
+              current.retryCount = (current.retryCount ?? 0) + 1;
+              return batchRetryDelayMs(
+                current.retryCount,
+                !!current.operationId,
+              );
+            },
+          );
           const rejectedBeforeAdmission =
             error instanceof WalletProviderError &&
             error.code === 'wallet_provider_rejected' &&
@@ -896,10 +913,7 @@ export class UserOperationWalletCallsDriver implements WalletCallsDriver {
             entry,
             rejectedBeforeAdmission ? 'failed' : 'blocked',
           );
-          this.retryAt.set(
-            entry.id,
-            Date.now() + (error instanceof NetworkFeeLimitError ? 2000 : 1000),
-          );
+          this.retryAt.set(entry.id, Date.now() + delay);
         }
       })().finally(() => {
         if (this.lanes.get(lane) === running) this.lanes.delete(lane);
@@ -995,6 +1009,12 @@ export class UserOperationWalletCallsDriver implements WalletCallsDriver {
       /* A read failure retains the historical inclusion and reservations. */
     }
     return true;
+  }
+  private retryNotBefore(entry: UserOperationBatch): number {
+    return Math.max(
+      this.retryAt.get(entry.id) ?? 0,
+      batchRetryNotBefore(entry),
+    );
   }
   private schedule(delay: number) {
     if (this.stopped) return;

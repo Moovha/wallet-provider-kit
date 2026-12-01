@@ -1110,3 +1110,49 @@ it('pages batch reports across retained history without returning another caller
   expect(t.s.sends).toBe(1);
   expect(t.f.state.signs).toBe(1);
 });
+
+it('paces automatic failed preparation across restarts and resumes the same batch once without another request', async () => {
+  const estimate = vi
+    .fn<(operation: UserOperationV07) => Promise<UserOperationV07>>()
+    .mockRejectedValue(
+      new WalletProviderError('wallet_provider_unavailable', 'not_dispatched'),
+    );
+  const t = await setup('10000000', false, false, undefined, estimate);
+  await t.submit();
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  try {
+    t.ports.driver.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(estimate).toHaveBeenCalledTimes(1);
+    const before = await t.f.onboarding.store.transaction((s) =>
+      structuredClone(Object.values(s.userOperationBatches!)[0]),
+    );
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(estimate).toHaveBeenCalledTimes(1);
+    await t.ports.driver.stop();
+    await t.restart();
+    t.ports.driver.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(estimate).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(estimate).toHaveBeenCalledTimes(2);
+    expect(t.s.sends + t.f.state.signs).toBe(0);
+    estimate.mockImplementation(async (operation) => operation);
+    await vi.advanceTimersByTimeAsync(9999);
+    expect(estimate).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(estimate).toHaveBeenCalledTimes(3);
+    expect(t.s.sends).toBe(1);
+    expect(t.f.state.signs).toBe(1);
+    const after = await t.f.onboarding.store.transaction(
+      (s) => Object.values(s.userOperationBatches!)[0],
+    );
+    expect(after.id).toBe(before.id);
+    expect(after.metadata).toEqual(before.metadata);
+    expect(after.input).toEqual(before.input);
+    expect(after.context).toEqual(before.context);
+  } finally {
+    await t.ports.driver.stop();
+    vi.useRealTimers();
+  }
+});
