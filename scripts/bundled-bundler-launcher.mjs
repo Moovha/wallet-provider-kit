@@ -14,6 +14,7 @@ import {
   createBundlerSimulations,
   maximumBundlerUserOperationGas,
   estimateNativeUserOperationGas,
+  NativeEstimateFundingError,
 } from './wpk-bundler-simulations.mjs';
 import { createServer } from 'node:http';
 import { readFile, readdir, writeFile, rename } from 'node:fs/promises';
@@ -116,13 +117,26 @@ const server = createServer(async (request, response) => {
       ) {
         const result = JSON.parse(payload);
         if (result.result && !result.error) {
-          result.result = await estimateNativeUserOperationGas({
-            operation: body.params[0],
-            estimate: result.result,
-            entryPoint: app.config.entryPoint,
-            request: (method, params) =>
-              app.rpc({ jsonrpc: '2.0', id: body.id, method, params }),
-          });
+          if (result.jsonrpc !== '2.0' || result.id !== body.id) throw Error();
+          try {
+            result.result = await estimateNativeUserOperationGas({
+              operation: body.params[0],
+              estimate: result.result,
+              entryPoint: app.config.entryPoint,
+              request: (method, params) =>
+                app.rpc({ jsonrpc: '2.0', id: body.id, method, params }),
+            });
+          } catch (error) {
+            if (!(error instanceof NativeEstimateFundingError)) throw error;
+            response.writeHead(200).end(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: body.id,
+                error: { code: -32508, message: 'Paymaster deposit too low' },
+              }),
+            );
+            return;
+          }
           payload = JSON.stringify(result);
         }
       }

@@ -94,6 +94,7 @@ it.each(['demand', 'queue'] as const)(
         join(directory, 'wpk-bundler-simulations.mjs'),
         `
       export const maximumBundlerUserOperationGas=1000000n;
+      export class NativeEstimateFundingError extends Error {}
       export const estimateNativeUserOperationGas=()=>{};
       export async function createBundlerSimulations(){return {
         configuration:{}, codeAt:()=>undefined, request:b=>b,

@@ -3,6 +3,7 @@ import { maximumSponsorGasLimit } from '../src/execution/defaults.js';
 import {
   maximumBundlerUserOperationGas,
   applyBundlerSimulationOverrides,
+  NativeEstimateFundingError,
 } from '../scripts/bundler-simulations.mjs';
 it('keeps the bundler ceiling aligned with accepted sponsorship configuration', () => {
   expect(maximumBundlerUserOperationGas).toBe(maximumSponsorGasLimit());
@@ -102,6 +103,7 @@ it('bounds unsigned gas against the deployed EntryPoint without signing, broadca
   let calls = 0,
     reorg = false,
     unexpected = false,
+    fundingFailure = false,
     callGas = '0x30000';
   const request = async (
     method: string,
@@ -134,11 +136,13 @@ it('bounds unsigned gas against the deployed EntryPoint without signing, broadca
         code: 3,
         data: abi.encodeErrorResult('FailedOp', [
           0,
-          unexpected
-            ? 'AA25 invalid nonce'
-            : gas >= 124000n
-              ? 'AA24 signature error'
-              : 'AA26 over verificationGasLimit',
+          fundingFailure
+            ? 'AA31 paymaster deposit too low'
+            : unexpected
+              ? 'AA25 invalid nonce'
+              : gas >= 124000n
+                ? 'AA24 signature error'
+                : 'AA26 over verificationGasLimit',
         ]),
       },
     };
@@ -191,6 +195,12 @@ it('bounds unsigned gas against the deployed EntryPoint without signing, broadca
     'EntryPoint estimate unavailable',
   );
   unexpected = false;
+  fundingFailure = true;
+  await expect(estimateNativeUserOperationGas(input)).rejects.toBeInstanceOf(
+    NativeEstimateFundingError,
+  );
+  expect(operation).toEqual(before);
+  fundingFailure = false;
   await expect(
     estimateNativeUserOperationGas({
       ...input,

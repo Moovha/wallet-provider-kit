@@ -1,4 +1,7 @@
 export const maximumBundlerUserOperationGas: bigint;
+export class NativeEstimateFundingError extends Error {
+  constructor();
+}
 export function applyBundlerSimulationOverrides(
   body: { method: string; params?: unknown[]; [key: string]: unknown },
   code: Record<string, string>,

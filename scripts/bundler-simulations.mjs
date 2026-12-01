@@ -156,6 +156,11 @@ const entryPointVerificationAbi = parseAbi([
   'function handleOps((address sender,uint256 nonce,bytes initCode,bytes callData,bytes32 accountGasLimits,uint256 preVerificationGas,bytes32 gasFees,bytes paymasterAndData,bytes signature)[] ops,address beneficiary)',
   'error FailedOp(uint256 opIndex,string reason)',
 ]);
+export class NativeEstimateFundingError extends Error {
+  constructor() {
+    super('Paymaster deposit too low');
+  }
+}
 /** Bound unsigned validation and execution estimates against deployed contracts before any real signature exists. */
 export async function estimateNativeUserOperationGas({
   operation,
@@ -227,6 +232,8 @@ export async function estimateNativeUserOperationGas({
     if (failure.errorName !== 'FailedOp' || failure.args[0] !== 0n)
       throw Error('Unclassified EntryPoint estimate');
     const code = failure.args[1].slice(0, 4);
+    if (failure.args[1] === 'AA31 paymaster deposit too low')
+      throw new NativeEstimateFundingError();
     if (code === 'AA24') return true;
     if (code === 'AA26' || code === 'AA23') return false;
     throw Error('EntryPoint estimate unavailable');
