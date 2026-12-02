@@ -14,6 +14,14 @@ import type {
 } from '../domain/principal.js';
 export interface UserOperationObservation {
   state: 'pending' | 'included' | 'safe' | 'finalized' | 'reorged' | 'expired';
+  /** Read-only absence-scan progress; grants no nonce or funding release. */
+  expiryScan?: {
+    verificationHash: string;
+    finalizedBlock: string;
+    blockHash: string;
+    blockTimestamp: string;
+    nextBlock: string;
+  };
   expiry?: {
     validUntil: string;
     finalizedBlock: string;
@@ -21,6 +29,8 @@ export interface UserOperationObservation {
     blockTimestamp: string;
   };
   receipt?: WalletCallsReceipt;
+  /** Binds the verified receipt to the operation and receipt-verifier inputs. */
+  receiptEvidence?: string;
   actualGasCost?: string;
   actualGasUsed?: string;
   observedAt: string;
@@ -44,6 +54,10 @@ export interface UserOperationExecution {
   observationRevision: number;
 }
 export interface UserOperationBatch {
+  /** Unsigned waiting is bounded by current delegation, independently of a later signing window. */
+  unsignedQueue?: true;
+  signingExpiresAt?: string;
+  firstFailure?: { code: string; at: string; origin?: string };
   lastFailure?: { code: string; at: string; origin?: string };
   retryCount?: number;
   timings?: Record<string, string>;

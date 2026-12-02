@@ -241,7 +241,7 @@ def inspect_layout(root: Path, source_root: Path | None = None) -> dict:
     ) as db:
         require(
             db.execute("PRAGMA application_id").fetchone()[0] == 0x57504B54
-            and db.execute("PRAGMA user_version").fetchone()[0] in (2, 3),
+            and db.execute("PRAGMA user_version").fetchone()[0] in (2, 3, 4, 5, 6, 7, 8, 9, 10),
             "Unsupported provider database identity or schema.",
         )
         require(

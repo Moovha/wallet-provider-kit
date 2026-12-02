@@ -1,5 +1,4 @@
 import {
-  recordPages,
   readState,
   readRecordPage,
   type RecordPageInput,
@@ -9,6 +8,8 @@ import {
   appendAudit,
   matchingRecords,
   recordCount,
+  maximumBatchSequence,
+  batchLaneWork,
   putRecord,
 } from '../onboarding/records.js';
 import { failureOrigin } from './failure-origin.js';
@@ -54,8 +55,10 @@ export interface UserOperationWalletCallsConfiguration {
     | 'maxFeePerGas'
     | 'maxPriorityFeePerGas'
   >;
-  maxDepthPerSafe: number;
-  maxWaitSeconds: number;
+  /** Optional host queue quota; omitted queues wait durably without a depth quota. */
+  maxDepthPerSafe?: number;
+  /** Optional unsigned queue deadline. Signed validity remains independently bounded. */
+  maxWaitSeconds?: number;
   pollIntervalSeconds: number;
   maxConcurrentAccounts?: number;
   maxDepthTotal?: number;
@@ -64,6 +67,8 @@ export interface UserOperationWalletCallsConfiguration {
 export class UserOperationWalletCallsDriver implements WalletCallsDriver {
   private readonly config: UserOperationWalletCallsConfiguration;
   private readonly configurationHash: string;
+  private readonly configurationHashes: Set<string>;
+  private laneCursor?: string;
   private timer?: ReturnType<typeof setTimeout>;
   private running?: Promise<void>;
   private stopped = true;
@@ -71,8 +76,8 @@ export class UserOperationWalletCallsDriver implements WalletCallsDriver {
   private nextWakeAt = 0;
   private readonly retryAt = new Map<string, number>();
   private cursor = 0;
-  private settlementCursor = 0;
-  private nextSettlementAt = 0;
+  private settlementAccountCursor = 0;
+  private settlementAfter?: string;
   private settling?: Promise<boolean>;
   constructor(
     private readonly actions: SupportedActions,
@@ -82,7 +87,9 @@ export class UserOperationWalletCallsDriver implements WalletCallsDriver {
     private readonly networkFees?: () => Promise<
       Pick<UserOperationV07, 'maxFeePerGas' | 'maxPriorityFeePerGas'>
     >,
-    private readonly prepareWork?: (work: () => Promise<void>) => Promise<void>,
+    private readonly prepareWork?: (
+      work: () => Promise<void>,
+    ) => Promise<void | boolean>,
     private readonly estimateOperation?: (
       operation: UserOperationV07,
     ) => Promise<UserOperationV07>,
@@ -90,21 +97,19 @@ export class UserOperationWalletCallsDriver implements WalletCallsDriver {
   ) {
     this.config = structuredClone(configuration);
     if (
-      !Number.isInteger(configuration.maxDepthPerSafe) ||
-      configuration.maxDepthPerSafe < 1 ||
-      configuration.maxDepthPerSafe > 100 ||
-      !Number.isInteger(configuration.maxWaitSeconds) ||
-      configuration.maxWaitSeconds < 30 ||
-      configuration.maxWaitSeconds > 3600 ||
-      !Number.isInteger(configuration.pollIntervalSeconds) ||
-      configuration.pollIntervalSeconds < 1 ||
-      configuration.pollIntervalSeconds > 300 ||
-      !Number.isInteger(configuration.maxConcurrentAccounts ?? 10) ||
-      (configuration.maxConcurrentAccounts ?? 10) < 1 ||
-      (configuration.maxConcurrentAccounts ?? 10) > 32 ||
-      !Number.isInteger(configuration.maxDepthTotal ?? 512) ||
-      (configuration.maxDepthTotal ?? 512) < 1 ||
-      (configuration.maxDepthTotal ?? 512) > 10000
+      [
+        configuration.maxDepthPerSafe,
+        configuration.maxDepthTotal,
+        configuration.maxWaitSeconds,
+      ].some(
+        (value) =>
+          value !== undefined && (!Number.isSafeInteger(value) || value < 1),
+      ) ||
+      !Number.isFinite(configuration.pollIntervalSeconds) ||
+      configuration.pollIntervalSeconds < 0.05 ||
+      configuration.pollIntervalSeconds > Math.floor(0x7fffffff / 1000) ||
+      !Number.isSafeInteger(configuration.maxConcurrentAccounts ?? 10) ||
+      (configuration.maxConcurrentAccounts ?? 10) < 1
     )
       throw new WalletCallsError(-32602);
     const gas = normalizeUserOperationV07({
@@ -122,10 +127,29 @@ export class UserOperationWalletCallsDriver implements WalletCallsDriver {
       ].some((g) => BigInt(g) === 0n)
     )
       throw new WalletCallsError(-32602);
-    this.configurationHash = canonicalHash([
-      this.config,
+    const binding = [
       execution.configurationHash,
       execution.signing.executionBinding().configurationHash,
+    ];
+    this.configurationHash = canonicalHash([
+      { gas: this.config.gas },
+      ...binding,
+    ]);
+    // Retain exact pre-scheduler bindings without treating their quotas as financial authority.
+    this.configurationHashes = new Set([
+      this.configurationHash,
+      canonicalHash([this.config, ...binding]),
+      canonicalHash([
+        {
+          gas: this.config.gas,
+          maxDepthPerSafe: 10,
+          maxWaitSeconds: 120,
+          pollIntervalSeconds: 1,
+          maxConcurrentAccounts: 10,
+          maxDepthTotal: 100,
+        },
+        ...binding,
+      ]),
     ]);
   }
   subscribe(listener: (batchId: string) => void) {
@@ -237,6 +261,7 @@ export class UserOperationWalletCallsDriver implements WalletCallsDriver {
       ))
         if (batch.operationId === id) batch.stage = 'awaiting-signatures';
     });
+    this.schedule(0);
     return result;
   }
   acceptPaymaster(value: unknown) {
@@ -279,7 +304,7 @@ export class UserOperationWalletCallsDriver implements WalletCallsDriver {
       deny();
     const expiresAt = await this.actions.applicationQueueExpiry(
         context.principal,
-        this.config.maxWaitSeconds,
+        this.config.maxWaitSeconds ?? Number.MAX_SAFE_INTEGER,
         input.account_id,
       ),
       authority = await this.actions.queueAuthority(
@@ -314,14 +339,22 @@ export class UserOperationWalletCallsDriver implements WalletCallsDriver {
           metadata.sender.toLowerCase() !== authority.safeAddress
         )
           deny();
-        const lane = matchingRecords(
-          state,
-          'userOperationBatches',
-          '$batchSender',
-          authority.safeAddress,
-        );
+        const lane =
+          this.config.maxDepthPerSafe === undefined
+            ? []
+            : matchingRecords(
+                state,
+                'userOperationBatches',
+                '$pendingBatchSender',
+                authority.safeAddress,
+              );
         if (
-          lane.some(
+          matchingRecords(
+            state,
+            'userOperationBatches',
+            '$batchReplay',
+            JSON.stringify([authority.safeAddress, metadata.id]),
+          ).some(
             (e) =>
               e.metadata.id === metadata.id &&
               e.metadata.sender.toLowerCase() === authority.safeAddress &&
@@ -331,6 +364,7 @@ export class UserOperationWalletCallsDriver implements WalletCallsDriver {
         )
           return 5720;
         if (
+          this.config.maxDepthPerSafe !== undefined &&
           lane.filter(
             (e) =>
               !['included', 'complete', 'expired', 'failed'].includes(e.stage),
@@ -338,12 +372,12 @@ export class UserOperationWalletCallsDriver implements WalletCallsDriver {
         )
           return 5740;
         if (
+          this.config.maxDepthTotal !== undefined &&
           recordCount(state, 'userOperationBatches', '$pendingBatch', 'yes') >=
-          (this.config.maxDepthTotal ?? 512)
+            this.config.maxDepthTotal
         )
           return 5740;
-        const sequence =
-          lane.reduce((max, e) => Math.max(max, e.sequence), 0) + 1;
+        const sequence = maximumBatchSequence(state, authority.safeAddress) + 1;
         if (!Number.isSafeInteger(sequence)) deny();
         const id = randomUUID();
         putRecord(state, 'userOperationBatches', id, {
@@ -360,7 +394,13 @@ export class UserOperationWalletCallsDriver implements WalletCallsDriver {
           address: authority.address,
           configurationHash: this.configurationHash,
           revision: this.actions.revision,
-          expiresAt,
+          expiresAt:
+            this.config.maxWaitSeconds === undefined
+              ? new Date(grant.expiresAt).toISOString()
+              : expiresAt,
+          ...(this.config.maxWaitSeconds === undefined
+            ? { unsignedQueue: true as const }
+            : {}),
           sequence,
           stage: 'queued',
           timings: { queued_at: new Date().toISOString() },
@@ -407,7 +447,8 @@ export class UserOperationWalletCallsDriver implements WalletCallsDriver {
                   key as 'issuer' | 'clientId' | 'subject'
                 ] === principal[key as 'issuer' | 'clientId' | 'subject'],
             ) &&
-            e.configurationHash === this.configurationHash,
+            (this.configurationHashes.has(e.configurationHash) ||
+              ['complete', 'expired', 'failed'].includes(e.stage)),
         );
       },
     );
@@ -444,6 +485,16 @@ export class UserOperationWalletCallsDriver implements WalletCallsDriver {
     refresh = true,
   ) {
     const entry = await this.load(principal, accountId, id);
+    if (!this.configurationHashes.has(entry.configurationHash)) {
+      const history = entry.operationId
+        ? await this.execution.readRetained(principal, entry.operationId)
+        : null;
+      return this.projection(
+        entry,
+        history,
+        history?.observation.state === 'finalized',
+      );
+    }
     const stored = entry.operationId
       ? await this.execution.load(entry.operationId)
       : null;
@@ -486,8 +537,8 @@ export class UserOperationWalletCallsDriver implements WalletCallsDriver {
       (state) => {
         this.assertListAuthority(state, principal, authorizeOperator);
       },
-      'configurationHash',
-      this.configurationHash,
+      'input.account_id',
+      this.execution.signing.executionBinding().accountIds,
     );
     const batches: WalletCallsBatchSummary[] = [];
     for (const id of page.items) {
@@ -525,7 +576,11 @@ export class UserOperationWalletCallsDriver implements WalletCallsDriver {
       const entry = getRecord(state, 'userOperationBatches', id);
       if (
         !entry ||
-        entry.configurationHash !== this.configurationHash ||
+        (!this.configurationHashes.has(entry.configurationHash) &&
+          (!['complete', 'expired', 'failed'].includes(entry.stage) ||
+            !this.execution.signing
+              .executionBinding()
+              .accountIds.includes(entry.input.account_id))) ||
         (!authorizeOperator &&
           !(['issuer', 'subject', 'clientId'] as const).every(
             (k) => entry.context.principal[k] === principal[k],
@@ -538,7 +593,13 @@ export class UserOperationWalletCallsDriver implements WalletCallsDriver {
     if (!authorizeOperator)
       await this.load(principal, entry.input.account_id, entry.metadata.id);
     const plan = entry.operationId
-      ? await this.execution.load(entry.operationId)
+      ? this.configurationHashes.has(entry.configurationHash)
+        ? await this.execution.load(entry.operationId)
+        : await this.execution.readRetained(
+            principal,
+            entry.operationId,
+            authorizeOperator,
+          )
       : null;
     return {
       account_id: entry.input.account_id,
@@ -552,7 +613,7 @@ export class UserOperationWalletCallsDriver implements WalletCallsDriver {
               ? 'succeeded'
               : entry.stage,
       policy_revision: entry.metadata.policyRevision,
-      expires_at: entry.expiresAt,
+      expires_at: entry.signingExpiresAt ?? entry.expiresAt,
       application_id: runtimeApplicationId(
         entry.context.principal.issuer,
         entry.context.principal.clientId,
@@ -568,7 +629,7 @@ export class UserOperationWalletCallsDriver implements WalletCallsDriver {
   private async timestamp(entry: UserOperationBatch, field: string) {
     await this.actions.onboarding.store.transaction((s) => {
       const current = getRecord(s, 'userOperationBatches', entry.id);
-      if (!current || current.configurationHash !== this.configurationHash)
+      if (!current || !this.configurationHashes.has(current.configurationHash))
         deny();
       (current.timings ??= {})[field] ??= new Date().toISOString();
     });
@@ -590,6 +651,13 @@ export class UserOperationWalletCallsDriver implements WalletCallsDriver {
         (s) => getRecord(s, 'idempotency', key)?.id,
       );
       if (recovered) entry.operationId = recovered;
+    }
+    if (entry.operationId && entry.unsignedQueue && !entry.signingExpiresAt) {
+      entry.signingExpiresAt = await this.actions.onboarding.store.transaction(
+        (state) =>
+          getRecord(state, 'supportedActions', entry.operationId!)?.approval
+            .action.expires_at ?? deny(),
+      );
     }
     const plan = entry.operationId
       ? await this.execution.load(entry.operationId)
@@ -615,7 +683,7 @@ export class UserOperationWalletCallsDriver implements WalletCallsDriver {
           const current =
             getRecord(state, 'userOperationBatches', entry.id) ?? deny();
           if (
-            current.configurationHash !== this.configurationHash ||
+            !this.configurationHashes.has(current.configurationHash) ||
             getRecord(state, 'deploymentBindings', 'service-v1')
               ?.activeRevision !== this.actions.revision
           )
@@ -649,16 +717,29 @@ export class UserOperationWalletCallsDriver implements WalletCallsDriver {
     }
     if (predecessor) {
       if (!predecessor.operationId) deny();
-      const previous = await this.execution.refresh(predecessor.operationId);
+      const previous = plan?.dispatch
+        ? await this.execution.refreshPredecessorForProgress(
+            predecessor.operationId,
+          )
+        : await this.execution.refresh(predecessor.operationId);
       if (
         !previous?.observation.receipt ||
         !['included', 'safe', 'finalized'].includes(previous.observation.state)
-      )
-        deny();
+      ) {
+        const expired =
+          previous?.observation.state === 'expired' &&
+          !!previous.observation.expiry;
+        // Restore the original lane head when canonical inclusion disappears.
+        // Only a verified expiry permits the next request to prepare a nonce.
+        await this.update(predecessor, expired ? 'expired' : 'processing');
+        if (!expired) return;
+      }
     }
     if (plan?.dispatch) {
       await this.execution.refresh(plan.operationId);
-    } else if (Date.parse(entry.expiresAt) <= Date.now()) {
+    } else if (
+      Date.parse(entry.signingExpiresAt ?? entry.expiresAt) <= Date.now()
+    ) {
       const sponsorship =
         entry.operationId && this.database.sponsorship.load(entry.operationId);
       if (
@@ -670,11 +751,21 @@ export class UserOperationWalletCallsDriver implements WalletCallsDriver {
         await this.update(entry, 'expired');
         return;
       }
+      if (
+        entry.operationId &&
+        sponsorship &&
+        !sponsorship.signatureCollection &&
+        (await this.execution.signing.releaseUnsigned(entry.operationId))
+      ) {
+        await this.update(entry, 'expired');
+        return;
+      }
       const exposed =
         entry.operationId &&
         (this.database.hasActionAttempts(entry.operationId) ||
           (sponsorship &&
-            (BigInt(sponsorship.validUntil) * 1000n > BigInt(Date.now()) ||
+            (!!sponsorship.signatureCollection ||
+              BigInt(sponsorship.validUntil) * 1000n > BigInt(Date.now()) ||
               this.database.hasActionAttempts(sponsorship.signingActionId))));
       await this.update(entry, exposed ? 'blocked' : 'expired');
       return;
@@ -688,7 +779,16 @@ export class UserOperationWalletCallsDriver implements WalletCallsDriver {
       const authority = await this.actions.queueAuthority(
         context.principal,
         entry.input,
-        entry.expiresAt,
+        entry.unsignedQueue
+          ? await this.actions.applicationQueueExpiry(
+              context.principal,
+              Math.max(
+                0,
+                Math.floor((Date.parse(entry.expiresAt) - Date.now()) / 1000),
+              ),
+              entry.input.account_id,
+            )
+          : entry.expiresAt,
       );
       if (
         authority.owner !== entry.owner ||
@@ -715,13 +815,25 @@ export class UserOperationWalletCallsDriver implements WalletCallsDriver {
       if (this.estimateOperation)
         operation = await this.estimateOperation(operation);
       await this.timestamp(entry, 'prepared_at');
+      const signingExpiresAt =
+        entry.unsignedQueue && !entry.operationId
+          ? await this.actions.applicationQueueExpiry(
+              context.principal,
+              Math.max(
+                0,
+                Math.floor((Date.parse(entry.expiresAt) - Date.now()) / 1000),
+              ),
+              entry.input.account_id,
+            )
+          : (entry.signingExpiresAt ?? entry.expiresAt);
       const admitted = await this.execution.signing.requestCalls(
         context,
         entry.input,
         operation,
-        entry.expiresAt,
+        signingExpiresAt,
       );
       entry.operationId = admitted.operation_id;
+      if (entry.unsignedQueue) entry.signingExpiresAt = signingExpiresAt;
       await this.update(entry, 'processing');
       await this.execution.execute(context, entry.operationId);
     }
@@ -748,7 +860,7 @@ export class UserOperationWalletCallsDriver implements WalletCallsDriver {
       const current =
         getRecord(state, 'userOperationBatches', entry.id) ?? deny();
       if (
-        current.configurationHash !== this.configurationHash ||
+        !this.configurationHashes.has(current.configurationHash) ||
         getRecord(state, 'deploymentBindings', 'service-v1')?.activeRevision !==
           this.actions.revision ||
         (current.operationId &&
@@ -757,58 +869,50 @@ export class UserOperationWalletCallsDriver implements WalletCallsDriver {
       )
         deny();
       if (entry.operationId) current.operationId = entry.operationId;
+      if (entry.signingExpiresAt) {
+        if (
+          current.signingExpiresAt &&
+          current.signingExpiresAt !== entry.signingExpiresAt
+        )
+          deny();
+        current.signingExpiresAt = entry.signingExpiresAt;
+      }
       if (!['complete', 'expired', 'failed'].includes(current.stage))
         current.stage = stage;
     });
-  }
-  private async retainedBatches(settlement = false) {
-    const entries: UserOperationBatch[] = [];
-    const accounts = settlement
-      ? [...new Set(this.execution.signing.executionBinding().accountIds)]
-      : [this.configurationHash];
-    for (const key of accounts) {
-      for await (const page of recordPages(
-        this.actions.onboarding.store,
-        'userOperationBatches',
-        (state, entry) => {
-          if (!settlement)
-            return !['complete', 'expired', 'failed'].includes(entry.stage)
-              ? entry
-              : undefined;
-          if (entry.stage === 'included') return entry;
-          if (
-            entry.stage === 'expired' &&
-            entry.operationId &&
-            !getRecord(state, 'supportedActions', entry.operationId)
-              ?.nonceReleased &&
-            getRecord(state, 'userOperationExecutions', entry.operationId)
-              ?.observation.expiry
-          )
-            return entry;
-          return undefined;
-        },
-        (state) => {
-          if (
-            getRecord(state, 'deploymentBindings', 'service-v1')
-              ?.activeRevision !== this.actions.revision
-          )
-            deny();
-        },
-        settlement ? 'input.account_id' : 'configurationHash',
-        key,
-      ))
-        entries.push(...page);
-    }
-    return entries;
   }
   async runOnce(
     snapshot?: readonly UserOperationBatch[],
     settlement = true,
   ): Promise<void> {
-    const entries = (snapshot ?? (await this.retainedBatches()))
+    let selectedSnapshot = snapshot;
+    if (!selectedSnapshot) {
+      const read = () =>
+        readState(this.actions.onboarding.store, (state) => {
+          if (
+            getRecord(state, 'deploymentBindings', 'service-v1')
+              ?.activeRevision !== this.actions.revision
+          )
+            deny();
+          return batchLaneWork(
+            state,
+            [...this.configurationHashes],
+            this.laneCursor,
+            Math.min(100, (this.config.maxConcurrentAccounts ?? 10) * 2),
+          );
+        });
+      let page = await read();
+      if (!page.entries.length && this.laneCursor) {
+        this.laneCursor = undefined;
+        page = await read();
+      }
+      this.laneCursor = page.lastSender;
+      selectedSnapshot = page.entries;
+    }
+    const entries = selectedSnapshot
       .filter(
         (e) =>
-          e.configurationHash === this.configurationHash &&
+          this.configurationHashes.has(e.configurationHash) &&
           !['complete', 'expired', 'failed'].includes(e.stage),
       )
       .sort((a, b) => a.sequence - b.sequence || a.id.localeCompare(b.id));
@@ -833,7 +937,8 @@ export class UserOperationWalletCallsDriver implements WalletCallsDriver {
         !this.lanes.has(head.entry.metadata.sender.toLowerCase()) &&
         !(
           head.entry.stage === 'awaiting-signatures' &&
-          Date.parse(head.entry.expiresAt) > Date.now()
+          Date.parse(head.entry.signingExpiresAt ?? head.entry.expiresAt) >
+            Date.now()
         ) &&
         (this.stopped || this.retryNotBefore(head.entry) <= Date.now()),
     );
@@ -886,7 +991,7 @@ export class UserOperationWalletCallsDriver implements WalletCallsDriver {
               const current =
                 getRecord(state, 'userOperationBatches', entry.id) ?? deny();
               if (
-                current.configurationHash !== this.configurationHash ||
+                !this.configurationHashes.has(current.configurationHash) ||
                 getRecord(state, 'deploymentBindings', 'service-v1')
                   ?.activeRevision !== this.actions.revision
               )
@@ -897,6 +1002,7 @@ export class UserOperationWalletCallsDriver implements WalletCallsDriver {
                 at: new Date().toISOString(),
                 ...(origin ? { origin } : {}),
               };
+              current.firstFailure ??= structuredClone(current.lastFailure);
               current.retryCount = (current.retryCount ?? 0) + 1;
               return batchRetryDelayMs(
                 current.retryCount,
@@ -919,7 +1025,10 @@ export class UserOperationWalletCallsDriver implements WalletCallsDriver {
         if (this.lanes.get(lane) === running) this.lanes.delete(lane);
         this.retryAt.set(
           entry.id,
-          Math.max(this.retryAt.get(entry.id) ?? 0, Date.now() + 1000),
+          Math.max(
+            this.retryAt.get(entry.id) ?? 0,
+            Date.now() + this.config.pollIntervalSeconds * 1000,
+          ),
         );
         this.schedule(0);
       });
@@ -927,11 +1036,11 @@ export class UserOperationWalletCallsDriver implements WalletCallsDriver {
       return running;
     });
     await Promise.allSettled(work);
-    if (settlement) await this.settleOnce(entries);
+    if (settlement) await this.settleOnce(snapshot ? entries : undefined);
   }
   /** Observe historical inclusion separately so finality reads cannot hold an admission worker. */
   async settleOnce(snapshot?: readonly UserOperationBatch[]): Promise<boolean> {
-    if (this.settling || Date.now() < this.nextSettlementAt) return false;
+    if (this.settling) return false;
     const running = this.settle(snapshot)
       .catch((error) => {
         if (
@@ -948,67 +1057,107 @@ export class UserOperationWalletCallsDriver implements WalletCallsDriver {
     return running;
   }
   private async settle(snapshot?: readonly UserOperationBatch[]) {
-    const entries = snapshot ?? (await this.retainedBatches(true));
-    const accountIds = new Set(
-      this.execution.signing.executionBinding().accountIds,
-    );
-    const expired = entries.filter(
-      (entry) =>
-        accountIds.has(entry.input.account_id) &&
-        entry.stage === 'expired' &&
-        entry.operationId,
-    );
-    if (expired.length) this.nextSettlementAt = Date.now() + 15000;
-    const unreleasedExpired = new Set(
-      expired.length
-        ? await this.actions.onboarding.store.transaction((state) =>
-            expired
-              .filter(
-                (entry) =>
-                  entry.stage === 'expired' &&
-                  entry.operationId &&
-                  !getRecord(state, 'supportedActions', entry.operationId)
-                    ?.nonceReleased &&
-                  getRecord(state, 'userOperationExecutions', entry.operationId)
-                    ?.observation.state === 'expired' &&
-                  getRecord(state, 'userOperationExecutions', entry.operationId)
-                    .observation.expiry,
-              )
-              .map((entry) => entry.id),
-          )
-        : [],
-    );
-    const included = entries.filter(
-      (entry) =>
-        accountIds.has(entry.input.account_id) &&
-        (entry.stage === 'included' || unreleasedExpired.has(entry.id)) &&
-        !this.lanes.has(entry.metadata.sender.toLowerCase()),
-    );
-    if (!included.length) return false;
-    this.nextSettlementAt = Date.now() + 15000;
-    const entry = included[this.settlementCursor++ % included.length];
-    try {
-      const plan = entry.operationId
-        ? await this.execution.refreshSettlement(entry.operationId)
-        : null;
-      if (plan?.observation.state === 'finalized')
-        await this.actions.onboarding.store.transaction((state) => {
-          const current =
-            getRecord(state, 'userOperationBatches', entry.id) ?? deny();
+    const accountIds = [
+      ...new Set(this.execution.signing.executionBinding().accountIds),
+    ];
+    if (!accountIds.length) return false;
+    const eligible = (state: ProviderState, entry: UserOperationBatch) =>
+      accountIds.includes(entry.input.account_id) &&
+      (entry.stage === 'included' ||
+        (entry.stage === 'expired' &&
+          entry.operationId &&
+          !getRecord(state, 'supportedActions', entry.operationId)
+            ?.nonceReleased &&
+          getRecord(state, 'userOperationExecutions', entry.operationId)
+            ?.observation.expiry));
+    let entries: readonly UserOperationBatch[];
+    if (snapshot)
+      entries = await readState(this.actions.onboarding.store, (state) =>
+        snapshot.filter((entry) => eligible(state, entry)).slice(0, 100),
+      );
+    else {
+      const accountId =
+        accountIds[this.settlementAccountCursor % accountIds.length];
+      const page = await readRecordPage(
+        this.actions.onboarding.store,
+        'userOperationBatches',
+        { after: this.settlementAfter, limit: 100 },
+        (state, entry) => (eligible(state, entry) ? entry : undefined),
+        (state) => {
           if (
             getRecord(state, 'deploymentBindings', 'service-v1')
-              ?.activeRevision !== this.actions.revision ||
-            current.configurationHash !== entry.configurationHash ||
-            current.operationId !== plan.operationId ||
-            current.stage !== 'included'
+              ?.activeRevision !== this.actions.revision
           )
             deny();
-          current.stage = 'complete';
-        });
-    } catch {
-      /* A read failure retains the historical inclusion and reservations. */
+        },
+        '$settlementBatchAccount',
+        accountId,
+      );
+      entries = page.items;
+      this.settlementAfter = page.next_cursor ?? undefined;
+      if (!this.settlementAfter)
+        this.settlementAccountCursor =
+          (this.settlementAccountCursor + 1) % accountIds.length;
     }
-    return true;
+    if (!entries.length) return false;
+    let finalized: bigint | undefined;
+    try {
+      finalized = await this.execution.finalityHint();
+    } catch {
+      /* Confidence is advisory; independent reconciliation remains available. */
+    }
+    const work = await readState(this.actions.onboarding.store, (state) =>
+      entries.filter((entry) => {
+        if (entry.stage !== 'included' || finalized === undefined) return true;
+        const plan = entry.operationId
+          ? getRecord(state, 'userOperationExecutions', entry.operationId)
+          : undefined;
+        return (
+          !plan?.observation.receipt ||
+          BigInt(plan.observation.receipt.blockNumber) <= finalized
+        );
+      }),
+    );
+    let cursor = 0;
+    await Promise.all(
+      Array.from({ length: Math.min(2, work.length) }, async () => {
+        while (cursor < work.length) {
+          const entry = work[cursor++];
+          try {
+            const plan = entry.operationId
+              ? await this.execution.refreshSettlement(entry.operationId)
+              : null;
+            if (!plan) continue;
+            const stage =
+              plan.observation.state === 'finalized'
+                ? 'complete'
+                : plan.observation.state === 'expired' &&
+                    plan.observation.expiry
+                  ? 'expired'
+                  : plan.observation.state === 'reorged'
+                    ? 'processing'
+                    : undefined;
+            if (!stage) continue;
+            await this.actions.onboarding.store.transaction((state) => {
+              const current =
+                getRecord(state, 'userOperationBatches', entry.id) ?? deny();
+              if (
+                getRecord(state, 'deploymentBindings', 'service-v1')
+                  ?.activeRevision !== this.actions.revision ||
+                current.configurationHash !== entry.configurationHash ||
+                current.operationId !== plan.operationId ||
+                current.stage !== entry.stage
+              )
+                deny();
+              current.stage = stage;
+            });
+          } catch {
+            /* Failed evidence retains the original identity and its obligations. */
+          }
+        }
+      }),
+    );
+    return work.length > 0;
   }
   private retryNotBefore(entry: UserOperationBatch): number {
     return Math.max(

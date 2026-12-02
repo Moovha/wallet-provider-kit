@@ -6,6 +6,7 @@ import {
   mkdtemp,
   mkdir,
   readFile,
+  rename,
   writeFile,
   rm,
   symlink,
@@ -13,12 +14,35 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-async function freePort() {
-  const server = createServer().listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  const port = (server.address() as { port: number }).port;
-  await new Promise<void>((resolve) => server.close(() => resolve()));
-  return port;
+async function freePort(proxyOffset = 0, excluded: number[] = []) {
+  for (;;) {
+    const server = createServer().listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const port = (server.address() as { port: number }).port;
+    let proxy: ReturnType<typeof createServer> | undefined;
+    try {
+      if (
+        port + proxyOffset > 65535 ||
+        excluded.includes(port) ||
+        excluded.includes(port + proxyOffset)
+      )
+        continue;
+      if (proxyOffset) {
+        proxy = createServer().listen(port + proxyOffset, '127.0.0.1');
+        try {
+          await once(proxy, 'listening');
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'EADDRINUSE') continue;
+          throw error;
+        }
+      }
+      return port;
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      if (proxy)
+        await new Promise<void>((resolve) => proxy!.close(() => resolve()));
+    }
+  }
 }
 async function eventually(check: () => Promise<void>) {
   const deadline = Date.now() + 5000;
@@ -32,31 +56,41 @@ async function eventually(check: () => Promise<void>) {
     }
   }
 }
-it.each(['demand', 'queue'] as const)(
-  'parks failed startup and recovers on %s without untrusted wakeups or repeated dispatch',
-  async (mode) => {
+it.each([
+  { mode: 'demand', walletCount: 100000 },
+  { mode: 'queue', walletCount: 1 },
+])(
+  'recovers on $mode with $walletCount wallets and admits only published senders',
+  async ({ mode, walletCount }) => {
     const directory = await mkdtemp(join(tmpdir(), 'wpk-launcher-'));
     let child: ChildProcess | undefined;
     try {
       const port = await freePort();
-      const childPort = await freePort();
+      const childPort = await freePort(1000, [port]);
       const config = {
         applicationId: 'a'.repeat(64),
         executorKey: '0x' + '11'.repeat(32),
+        ...(mode === 'queue'
+          ? { additionalExecutorKey: '0x' + '55'.repeat(32) }
+          : {}),
         authorization: 'offline-authorization-'.repeat(3),
         chainId: '0x2105',
         genesisHash: '0x' + '22'.repeat(32),
         rpcUrls: ['https://rpc.example.test'],
         entryPoint: '0x' + '33'.repeat(20),
         paymaster: '0x' + '44'.repeat(20),
-        accounts: ['0x' + '55'.repeat(20)],
+        accounts: Array.from(
+          { length: walletCount },
+          (_, i) => '0x' + (i + 1).toString(16).padStart(40, '0'),
+        ),
       };
       const configurationDirectory = join(directory, 'config');
       await mkdir(configurationDirectory);
-      await writeFile(
-        join(configurationDirectory, config.applicationId + '.json'),
-        JSON.stringify(config),
+      const configPath = join(
+        configurationDirectory,
+        config.applicationId + '.json',
       );
+      await writeFile(configPath, JSON.stringify(config));
       const launcher = (
         await readFile('scripts/bundled-bundler-launcher.mjs', 'utf8')
       )
@@ -122,6 +156,8 @@ it.each(['demand', 'queue'] as const)(
       import {readFileSync,appendFileSync} from 'node:fs';
       import {createServer} from 'node:http';
       const c=JSON.parse(readFileSync(process.argv.at(-1)));
+      const keys=c['executor-private-keys'];
+      appendFileSync(${JSON.stringify(join(directory, 'executor-count'))},String(Array.isArray(keys)?keys.length:1));
       const server=createServer(async(req,res)=>{
         let raw='';for await(const chunk of req)raw+=chunk;
         const b=JSON.parse(raw);
@@ -190,14 +226,65 @@ it.each(['demand', 'queue'] as const)(
           ((await response.json()) as { result: string[] }).result,
         ).toEqual([config.entryPoint]);
       }
+      expect(await readFile(join(directory, 'executor-count'), 'utf8')).toBe(
+        mode === 'queue' ? '2' : '1',
+      );
       expect(await readFile(join(directory, 'probes'), 'utf8')).toBe(
         'probe\nprobe\n',
       );
-      const result = await request('eth_sendUserOperation', [
-        { sender: config.accounts[0], paymaster: config.paymaster },
+      const operation = (sender: string) => [
+        { sender, paymaster: config.paymaster },
         config.entryPoint,
-      ]);
+      ];
+      const sender = '0x' + config.accounts.at(-1)!.slice(2).toUpperCase();
+      const result = await request('eth_sendUserOperation', operation(sender));
       expect(result.status).toBe(200);
+      expect(await readFile(join(directory, 'sends'), 'utf8')).toBe('send\n');
+
+      const replacement = '0x' + '77'.repeat(20);
+      if (mode === 'queue') {
+        await writeFile(
+          configPath + '.tmp',
+          JSON.stringify({
+            ...config,
+            additionalExecutorKey: '0x' + '88'.repeat(32),
+            accounts: [replacement],
+          }),
+        );
+        await rename(configPath + '.tmp', configPath);
+        await eventually(async () => {
+          expect(
+            (
+              await request(
+                'eth_estimateUserOperationGas',
+                operation(replacement),
+              )
+            ).status,
+          ).toBe(200);
+        });
+        expect(
+          (await request('eth_estimateUserOperationGas', operation(sender)))
+            .status,
+        ).toBe(503);
+        expect(await readFile(join(directory, 'executor-count'), 'utf8')).toBe(
+          '2',
+        );
+      }
+      await writeFile(
+        configPath + '.tmp',
+        JSON.stringify({ ...config, accounts: [replacement] }),
+      );
+      await rename(configPath + '.tmp', configPath);
+      await eventually(async () => {
+        const response = await request(
+          'eth_estimateUserOperationGas',
+          operation(replacement),
+        );
+        expect(response.status).toBe(200);
+      });
+      expect(
+        (await request('eth_sendUserOperation', operation(sender))).status,
+      ).toBe(503);
       expect(await readFile(join(directory, 'sends'), 'utf8')).toBe('send\n');
     } finally {
       if (child && child.exitCode === null) {

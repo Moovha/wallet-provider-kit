@@ -611,19 +611,23 @@ export class SupportedActions {
       )) {
         if (
           record.nonceDomain !== 'safe-4337-v07' ||
-          record.nonceReleased ||
+          (record.nonceReleased && record.status === 'denied') ||
           record.intent?.account.address.toLowerCase() !==
             intent.account.address.toLowerCase() ||
           record.intent.nonce !== intent.nonce
         )
           continue;
+        const sponsorship = getRecord(
+          state,
+          'sponsorships',
+          record.approval.action.action_id,
+        );
         if (
           Date.parse(record.approval.action.expires_at) > Date.now() ||
           this.database.hasActionAttempts(record.approval.action.action_id) ||
-          Object.keys(
-            getRecord(state, 'sponsorships', record.approval.action.action_id)
-              ?.signatureCollection?.signatures ?? {},
-          ).length > 0
+          !!sponsorship?.signatureCollection ||
+          (sponsorship &&
+            this.database.hasActionAttempts(sponsorship.signingActionId))
         )
           throw new WalletProviderError('wallet_attempt_conflict');
         record.status = 'denied';

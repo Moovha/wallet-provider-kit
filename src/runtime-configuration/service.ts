@@ -1,5 +1,6 @@
 import { appendAudit, getRecord } from '../onboarding/records.js';
 import { prepareSafeWalletRecords } from '../sponsorship/wallet-records.js';
+import { prepareSafeWalletSetupJournals } from '../sponsorship/setup-journal.js';
 import { etherscanEndpoint } from '../execution/etherscan.js';
 import { RpcEndpointPool } from '../execution/rpc-pool.js';
 import {
@@ -441,7 +442,9 @@ export class RuntimeConfigurationService {
   }
   /** Initialize the current deployment's empty registry without publishing policy or granting access. */
   async initialize() {
-    await this.transaction(() => undefined);
+    await this.transaction((registry, state) =>
+      prepareSafeWalletSetupJournals(state, registry),
+    );
   }
   private transaction<T>(
     operation: (registry: RuntimeConfigurationState, state: ProviderState) => T,

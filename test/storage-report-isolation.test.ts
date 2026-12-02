@@ -12,6 +12,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { StorageConnection } from '../src/storage/connection.js';
+import { openProviderDatabaseWithReadAhead } from '../src/storage/open-with-read-ahead.js';
 import { sqliteOnboardingStore } from '../src/storage/onboarding.js';
 import { getRecord, putRecord } from '../src/onboarding/records.js';
 import { readRecordPage, recordPages } from '../src/onboarding/record-pages.js';
@@ -57,13 +58,17 @@ it('keeps readiness bounded after opening, still verifies startup integrity and 
       .filter((sql) => sql.includes('sqlite_schema'))
       .every((sql) => sql.includes('LIMIT')),
   ).toBe(true);
+  const reopened = await openProviderDatabaseWithReadAhead({ directory });
+  connections.push(reopened);
+  expect(queries).toContain('PRAGMA quick_check');
+  queries.length = 0;
   raw.exec('PRAGMA foreign_keys=OFF');
   raw.exec(
     "INSERT INTO attempts VALUES('scope','provider','orphan','unknown','lease',1,NULL,NULL)",
   );
-  expect(() => new StorageConnection({ directory })).toThrow(
-    'wallet_provider_configuration',
-  );
+  await expect(
+    openProviderDatabaseWithReadAhead({ directory }),
+  ).rejects.toThrow('wallet_provider_configuration');
   expect(queries).toContain('PRAGMA foreign_key_check');
   raw.exec('DELETE FROM attempts; DROP TRIGGER onboarding_records_update');
   expect(await connection.ready()).toBe(false);
@@ -74,6 +79,10 @@ it('allows an external writer during a read snapshot and rejects read-callback m
     .prepare('INSERT INTO onboarding_records VALUES(?,?,?)')
     .run('accounts', 'a', '{ "id": "a", "owner": "before" }');
   await store.read!((state) => {
+    expect(connection.get('PRAGMA query_only')!.query_only).toBe(1);
+    expect(() => connection.transaction(() => true)).toThrow(
+      'wallet_attempt_unavailable',
+    );
     expect(getRecord(state, 'accounts', 'a').owner).toBe('before');
     raw.exec('BEGIN IMMEDIATE');
     raw
@@ -108,6 +117,33 @@ it('allows an external writer during a read snapshot and rejects read-callback m
   expect(
     await store.read!((state) => getRecord(state, 'accounts', 'a').owner),
   ).toBe('allowed');
+});
+it('keeps prepared reads and writes on separate handles without toggling query-only mode', () => {
+  const { connection } = fixture();
+  const sql = 'SELECT 1 AS fixture';
+  const handles: DatabaseSync[] = [];
+  const prepare = DatabaseSync.prototype.prepare;
+  vi.spyOn(DatabaseSync.prototype, 'prepare').mockImplementation(function (
+    this: DatabaseSync,
+    query: string,
+  ) {
+    if (query === sql) handles.push(this);
+    return prepare.call(this, query);
+  });
+  const statements = vi.spyOn(DatabaseSync.prototype, 'exec');
+  for (let i = 0; i < 3; i++) {
+    expect(connection.transaction(() => connection.get(sql))).toEqual({
+      fixture: 1,
+    });
+    expect(connection.transaction(() => connection.get(sql), true)).toEqual({
+      fixture: 1,
+    });
+  }
+  expect(handles).toHaveLength(2);
+  expect(handles[0]).not.toBe(handles[1]);
+  expect(
+    statements.mock.calls.flat().some((sql) => sql.includes('query_only')),
+  ).toBe(false);
 });
 it('keeps filtered cursors and page size bounded, and releases the read snapshot between bulk pages', async () => {
   const { raw, store, connection } = fixture();
@@ -230,6 +266,10 @@ it('rotates order recovery past finalized history through bounded read pages', a
 
 it('publishes complete streamed bundler configuration and preserves the original on an interrupted page', async () => {
   const { directory } = fixture();
+  const infrastructure = {
+    paymaster: { address: 'offline-paymaster' },
+    executor: { key: 'offline-ciphertext' },
+  };
   let fail = false;
   const runtime = Object.assign(Object.create(SafeWalletRuntime.prototype), {
     directory,
@@ -242,10 +282,10 @@ it('publishes complete streamed bundler configuration and preserves the original
       },
     },
     domain: { entryPoint: 'offline-entrypoint', chainId: '0x14a34' },
-    current: async () => ({
-      paymaster: { address: 'offline-paymaster' },
-      executor: { key: 'offline-ciphertext' },
-    }),
+    readCurrentInfrastructure: async (
+      _applicationId: string,
+      select: (record: typeof infrastructure) => unknown,
+    ) => select(infrastructure),
     resources: { rpcEndpoints: async () => ['https://offline.invalid'] },
     cipher: { open: () => 'disposable-offline-fixture' },
     applicationWalletPages: async function* () {

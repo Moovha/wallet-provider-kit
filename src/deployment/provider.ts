@@ -1,3 +1,4 @@
+import { transitionMatches } from '../sponsorship/execution-transition.js';
 import { loadOrderPricePolicyAdapter } from '../orders/application-price-policy.js';
 import { readState } from '../onboarding/record-pages.js';
 import { appendAudit, getRecord } from '../onboarding/records.js';
@@ -37,6 +38,7 @@ import {
 import { createAuthenticator } from '../service/auth.js';
 import { createServer } from '../service/server.js';
 import { openProviderDatabase } from '../storage/index.js';
+import { openProviderDatabaseWithReadAhead } from '../storage/open-with-read-ahead.js';
 import {
   ConfigurationError,
   resolveSecret,
@@ -49,6 +51,9 @@ import { SupportedActions } from './actions.js';
 export async function createConfiguredProvider(
   input: unknown,
   directory = process.cwd(),
+  options: {
+    maintenance?: (contexts: readonly NetworkContext[]) => Promise<void>;
+  } = {},
 ) {
   if (
     process.env.GAE_SERVICE === 'exchange' ||
@@ -56,7 +61,7 @@ export async function createConfiguredProvider(
   )
     throw new ConfigurationError(['/: unsafe environment']);
   const config = validateProviderConfiguration(input);
-  const database = openProviderDatabase({
+  const database = await openProviderDatabaseWithReadAhead({
     directory: resolve(directory, config.storage.directory),
   });
   const contexts: NetworkContext[] = [];
@@ -117,8 +122,11 @@ export async function createConfiguredProvider(
       configurations.length > 1
         ? fingerprint(
             configurations.map(
-              ({ walletServiceRefillLimits: _refillLimits, ...authority }) =>
-                authority,
+              ({
+                executionScheduling: _scheduling,
+                walletServiceRefillLimits: _refillLimits,
+                ...authority
+              }) => authority,
             ),
           )
         : undefined;
@@ -193,7 +201,8 @@ export async function createConfiguredProvider(
       documentation: config.http?.documentation ?? false,
       requestsPerMinute: config.http?.requestsPerMinute,
     });
-    for (const context of contexts) await context.start();
+    if (options.maintenance) await options.maintenance(contexts);
+    else for (const context of contexts) await context.start();
     return app;
   } catch (error) {
     for (const context of contexts) await context.safeWallet?.close();
@@ -307,10 +316,16 @@ async function createNetworkContext(
     ? [config.approvedCalls, config.safeWallet]
     : config.approvedCalls;
   const actionPolicyRevisionBase = fingerprint(callPolicyBinding);
+  const transition = await database.onboardingStore.transaction(
+    (state) =>
+      getRecord(state, 'deploymentBindings', 'service-v1')?.executionTransition,
+  );
   const actionPolicyRevision =
-    network.testnet && !database.networkScope
-      ? actionPolicyRevisionBase
-      : fingerprint([network.name, actionPolicyRevisionBase]);
+    transition && transitionMatches(config, transition)
+      ? transition.actionPolicyRevision
+      : network.testnet && !database.networkScope
+        ? actionPolicyRevisionBase
+        : fingerprint([network.name, actionPolicyRevisionBase]);
   onboarding = new OnboardingService(
     management ? { ...config.policy, applications: [] } : config.policy,
     database.onboardingStore,

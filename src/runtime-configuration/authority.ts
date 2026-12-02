@@ -13,6 +13,7 @@ import type {
 import { validateApprovedCallPolicy } from '../execution/approved-calls.js';
 import { deny } from '../onboarding/policy.js';
 import { canonicalHash } from '../domain/canonical.js';
+import { normalizeObligation } from './obligations.js';
 import {
   normalizeRuntimePolicy,
   runtimeApplicationId,
@@ -26,6 +27,8 @@ export interface RuntimePolicySnapshot {
   policy_hash: string;
   policy: RuntimePolicy;
 }
+const normalizedPolicyHashes = new Set<string>();
+
 export function validateRuntimeSnapshot(snapshot: RuntimePolicySnapshot): void {
   if (
     !snapshot ||
@@ -35,7 +38,13 @@ export function validateRuntimeSnapshot(snapshot: RuntimePolicySnapshot): void {
     !/^[1-9][0-9]{0,19}$/.test(snapshot.revision) ||
     BigInt(snapshot.revision) >= 2n ** 64n ||
     !snapshot.policy.enabled ||
-    snapshot.policy_hash !== canonicalHash(snapshot.policy) ||
+    snapshot.policy_hash !== canonicalHash(snapshot.policy)
+  )
+    deny();
+  // Reuse normalization of identical contents. Current authorization reads
+  // the publication and resources separately.
+  if (normalizedPolicyHashes.has(snapshot.policy_hash)) return;
+  if (
     canonicalHash(
       normalizeRuntimePolicy({
         expected_revision: '0',
@@ -44,6 +53,11 @@ export function validateRuntimeSnapshot(snapshot: RuntimePolicySnapshot): void {
     ) !== snapshot.policy_hash
   )
     deny();
+  if (normalizedPolicyHashes.size >= 128)
+    normalizedPolicyHashes.delete(
+      normalizedPolicyHashes.values().next().value!,
+    );
+  normalizedPolicyHashes.add(snapshot.policy_hash);
 }
 export function currentRuntimePolicy(
   state: ProviderState,
@@ -101,10 +115,10 @@ export function currentRuntimePolicy(
         });
       }
     } else policy.action_requirements = structuredClone(manifest);
-    policy.action_requirements = normalizeRuntimePolicy({
-      expected_revision: '0',
-      policy,
-    }).policy.action_requirements;
+    policy.action_requirements = normalizeObligation(
+      'actions',
+      policy.action_requirements,
+    );
   }
   const resources = Object.values(registry?.obligations?.records ?? {}).filter(
     (r) => r.application_id === application_id,

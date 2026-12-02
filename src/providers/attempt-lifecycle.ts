@@ -186,9 +186,11 @@ export function createAttemptLifecycle(
       throw journalUnavailable();
     const leaseToken = claim.leaseToken;
     let result: WalletAttemptResult;
+    let authorizationCompleted = false;
     let dispatchStarted = false;
     try {
       await authorize(attempt);
+      authorizationCompleted = true;
       if (Date.parse(claim.leaseExpiresAt) <= Date.now())
         throw journalUnavailable();
       recheck();
@@ -205,7 +207,14 @@ export function createAttemptLifecycle(
               outcome: dispatchStarted ? 'unknown' : 'not_dispatched',
             };
       try {
-        await journal.fail(attempt, leaseToken, failure);
+        if (
+          !authorizationCompleted &&
+          failure.code === 'wallet_provider_unavailable' &&
+          failure.outcome === 'not_dispatched' &&
+          journal.releaseUndispatched
+        )
+          await journal.releaseUndispatched(attempt, leaseToken);
+        else await journal.fail(attempt, leaseToken, failure);
       } catch {
         throw journalUnavailable();
       }

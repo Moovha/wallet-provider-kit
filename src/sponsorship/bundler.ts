@@ -84,7 +84,14 @@ export function validateBundlerConfiguration(config: BundlerConfigurationV07) {
     throw new WalletProviderError('wallet_provider_configuration');
   }
 }
-/** Fixed trusted bundler. No retries or URL selection from wallet calls. */
+export class BundlerPaymasterFundingError extends WalletProviderError {
+  constructor() {
+    super('wallet_provider_unavailable', 'not_dispatched');
+  }
+}
+const paymasterFundingRejection = Symbol();
+
+/** Fixed trusted bundler. Each call makes one request to the configured endpoint. */
 export function createBundlerClientV07(
   config: BundlerConfigurationV07,
   domain: UserOperationDomainV07,
@@ -162,13 +169,26 @@ export function createBundlerClientV07(
         value.id !== id ||
         Object.keys(value).some(
           (k) => !['jsonrpc', 'id', 'result', 'error'].includes(k),
-        ) ||
-        !Object.hasOwn(value, 'result') ||
-        Object.hasOwn(value, 'error')
+        )
       )
         throw new Error();
+      const operation = params[0];
+      if (
+        mutation &&
+        record(operation) &&
+        typeof operation.paymaster === 'string' &&
+        !Object.hasOwn(value, 'result') &&
+        record(value.error) &&
+        value.error.code === -32508 &&
+        typeof value.error.message === 'string'
+      )
+        throw paymasterFundingRejection;
+      if (!Object.hasOwn(value, 'result') || Object.hasOwn(value, 'error'))
+        throw new Error();
       return value.result;
-    } catch {
+    } catch (error) {
+      if (error === paymasterFundingRejection)
+        throw new BundlerPaymasterFundingError();
       rpcCapacity(request, config.url).invalidateGenesis();
       throw new WalletProviderError(
         'wallet_provider_unavailable',

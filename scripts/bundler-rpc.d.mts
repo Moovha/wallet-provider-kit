@@ -18,4 +18,5 @@ export function bundlerNetworkProfile(chainId: string): {
   'chain-type': 'default' | 'op-stack';
   'block-time': number;
   'gas-price-refresh-interval': 0;
+  'max-bundle-interval': 50 | 100;
 };

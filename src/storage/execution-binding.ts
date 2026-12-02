@@ -43,8 +43,11 @@ export function bindExecutionMechanism(
   // Existing v1 admissions predate the lock. Treat every admitted signature as possible exposure,
   // including failures, unknown responses and expired leases, independent of backend namespace.
   for (const row of connection.all(
-    'SELECT DISTINCT p.record FROM approvals p JOIN admissions a ON a.approval_id=p.id WHERE p.account_id=?',
+    `SELECT p.record FROM approvals p
+     WHERE p.account_id=? AND json_extract(p.record,'$.action.operation_id')=?
+       AND EXISTS (SELECT 1 FROM admissions a WHERE a.approval_id=p.id)`,
     approval.account.accountId,
+    approval.action.operation_id,
   )) {
     const admitted: FinancialApproval = JSON.parse(String(row.record));
     if (identity(admitted) === key && approvalMechanism(admitted) !== mechanism)

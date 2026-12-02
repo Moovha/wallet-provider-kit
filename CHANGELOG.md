@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Use EntryPoint 0.9 for mainnet Safe execution, with EIP-712 operation hashes,
+  pinned bundler simulations and an EOA caller for native validation estimates.
+- Add an operator-authorized atomic Safe module transition that preserves wallet
+  addresses and original recovery recipes. Equivalent call-policy consent and
+  terminal historical receipts remain available across the transition.
+- Preserve EntryPoint 0.7 operation handling for retained deployments and testnets.
+- Update vulnerable transitive WebSocket and file-pattern dependencies.
+
 - Move application-specific fiat pricing to application-owned, operator-installed
   price adapters. The provider verifies a pinned module hash and independently
   enforces decoded order limits, current authority, signing and recovery.

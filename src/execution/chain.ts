@@ -1,9 +1,17 @@
 import { record } from '../domain/json.js';
 
-import { rpcCapacity, type RpcCapacity } from './rpc-capacity.js';
+import {
+  rpcCapacity,
+  rpcScheduling,
+  type RpcCapacity,
+} from './rpc-capacity.js';
 import { WalletProviderError } from '../domain/signing.js';
 const hashPattern = /^0x[0-9a-fA-F]{64}$/;
 const bytesPattern = /^0x(?:[0-9a-fA-F]{2})*$/;
+const latestHeadKey = JSON.stringify([
+  'eth_getBlockByNumber',
+  ['latest', false],
+]);
 const rpcReadMethods = [
   'eth_getTransactionCount',
   'eth_chainId',
@@ -53,6 +61,7 @@ export class RpcReader {
     concurrency = 1,
     private readonly coalesceReads = false,
     private readonly retryMode: 'bounded' | 'endpoint-failover' = 'bounded',
+    private readonly latestHeadMaxAge = 250,
   ) {
     if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 4)
       throw new WalletProviderError('wallet_provider_configuration');
@@ -87,18 +96,43 @@ export class RpcReader {
     method: 'eth_chainId' | 'eth_getBlockByNumber',
     params: unknown[],
   ) {
+    return (await this.feedSample(method, params)).value;
+  }
+  isLatestHeadSample(version: number) {
+    return this.capacity.isFeedSampleCurrent(
+      latestHeadKey,
+      version,
+      this.latestHeadMaxAge,
+    );
+  }
+  refreshLatestHead(version: number | undefined) {
+    if (version === undefined)
+      return this.call('eth_getBlockByNumber', ['latest', false]);
+    this.capacity.invalidateFeedSample(latestHeadKey, version);
+    return this.feed('eth_getBlockByNumber', ['latest', false]);
+  }
+  /** Identify a shared read-only feed sample without extending its existing lifetime. */
+  async feedSample(
+    method: 'eth_chainId' | 'eth_getBlockByNumber',
+    params: unknown[],
+  ) {
     const tag = params[0];
     if (method === 'eth_chainId' && params.length !== 0)
       throw new WalletProviderError('wallet_provider_input');
     if (
       method === 'eth_getBlockByNumber' &&
-      (!['latest', 'safe', 'finalized'].includes(String(tag)) ||
+      (params.length !== 2 ||
+        !['latest', 'safe', 'finalized'].includes(String(tag)) ||
         params[1] !== false)
     )
       throw new WalletProviderError('wallet_provider_input');
     const ttl =
-      method === 'eth_chainId' ? 60000 : tag === 'latest' ? 250 : 15000;
-    return this.capacity.feedRead(JSON.stringify([method, params]), ttl, () =>
+      method === 'eth_chainId'
+        ? 60000
+        : tag === 'latest'
+          ? this.latestHeadMaxAge
+          : 15000;
+    return this.capacity.feedSample(JSON.stringify([method, params]), ttl, () =>
       this.call(method, params),
     );
   }
@@ -111,7 +145,8 @@ export class RpcReader {
     } catch {
       throw new WalletProviderError('wallet_provider_input');
     }
-    if (this.queued >= 64) unavailable();
+    if (this.queued >= rpcScheduling(this.request).maximumPendingReadsPerReader)
+      unavailable();
     this.queued++;
     const dispatch = () => {
       const lane = this.cursor;

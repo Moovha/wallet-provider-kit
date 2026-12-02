@@ -17,7 +17,7 @@ import {
   NativeEstimateFundingError,
 } from './wpk-bundler-simulations.mjs';
 import { createServer } from 'node:http';
-import { readFile, readdir, writeFile, rename } from 'node:fs/promises';
+import { open, readdir, writeFile, rename } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { timingSafeEqual } from 'node:crypto';
 import { join } from 'node:path';
@@ -123,6 +123,7 @@ const server = createServer(async (request, response) => {
               operation: body.params[0],
               estimate: result.result,
               entryPoint: app.config.entryPoint,
+              executorKey: app.config.executorKey,
               request: (method, params) =>
                 app.rpc({ jsonrpc: '2.0', id: body.id, method, params }),
             });
@@ -172,9 +173,7 @@ function validateRequest(body, config) {
     if (
       body.params.length !== 2 ||
       entry?.toLowerCase() !== config.entryPoint.toLowerCase() ||
-      !config.accounts.some(
-        (a) => a.toLowerCase() === op?.sender?.toLowerCase(),
-      ) ||
+      !config.accounts.has(op?.sender?.toLowerCase()) ||
       op?.paymaster?.toLowerCase() !== config.paymaster.toLowerCase()
     )
       throw Error();
@@ -214,6 +213,47 @@ async function waitForApplication(app) {
   }
   throw Error('Bundler unavailable');
 }
+async function readConfiguration(name) {
+  const applicationId = name.slice(0, -5);
+  const file = await open(join(root, name), 'r');
+  try {
+    // Check the open file so an atomic replacement cannot pair new data with old metadata.
+    const { dev, ino, size, ctimeNs, mtimeNs } = await file.stat({
+      bigint: true,
+    });
+    const version = `${dev}:${ino}:${size}:${ctimeNs}:${mtimeNs}`;
+    const cached = configurations.get(applicationId);
+    if (cached?.version === version) return cached;
+
+    const config = JSON.parse(await file.readFile('utf8'));
+    if (
+      config.applicationId !== applicationId ||
+      !/^0x[a-f0-9]{64}$/.test(config.executorKey) ||
+      (config.additionalExecutorKey !== undefined &&
+        (!/^0x[a-f0-9]{64}$/.test(config.additionalExecutorKey) ||
+          config.additionalExecutorKey === config.executorKey)) ||
+      typeof config.authorization !== 'string' ||
+      config.authorization.length < 32 ||
+      !/^0x[0-9a-f]+$/.test(config.chainId) ||
+      !/^0x[0-9a-f]{64}$/.test(config.genesisHash) ||
+      !Array.isArray(config.rpcUrls) ||
+      config.rpcUrls.length > 3 ||
+      !config.rpcUrls.length ||
+      config.rpcUrls.some((u) => !u.startsWith('https://')) ||
+      !Array.isArray(config.accounts)
+    )
+      throw Error();
+    const accounts = new Set();
+    for (const account of config.accounts) {
+      if (typeof account !== 'string' || !/^0x[0-9a-f]{40}$/i.test(account))
+        throw Error();
+      accounts.add(account.toLowerCase());
+    }
+    return { ...config, accounts, version };
+  } finally {
+    await file.close();
+  }
+}
 async function refreshApplications() {
   let names;
   try {
@@ -223,24 +263,9 @@ async function refreshApplications() {
   }
   for (const name of names.filter((n) => /^[a-f0-9]{64}\.json$/.test(n))) {
     try {
-      const config = JSON.parse(await readFile(join(root, name), 'utf8'));
-      if (
-        config.applicationId + '.json' !== name ||
-        !/^[a-f0-9]{64}$/.test(config.applicationId) ||
-        !/^0x[a-f0-9]{64}$/.test(config.executorKey) ||
-        typeof config.authorization !== 'string' ||
-        config.authorization.length < 32 ||
-        !/^0x[0-9a-f]+$/.test(config.chainId) ||
-        !/^0x[0-9a-f]{64}$/.test(config.genesisHash) ||
-        !Array.isArray(config.rpcUrls) ||
-        config.rpcUrls.length > 3 ||
-        !config.rpcUrls.length ||
-        config.rpcUrls.some((u) => !u.startsWith('https://')) ||
-        !Array.isArray(config.accounts) ||
-        config.accounts.length > 10000
-      )
-        throw Error();
-      const previous = applications.get(config.applicationId);
+      const config = await readConfiguration(name);
+      const { applicationId } = config;
+      const previous = applications.get(applicationId);
       if (previous) {
         // Account activation changes only admission, never an executor's nonce owner.
         if (
@@ -251,19 +276,21 @@ async function refreshApplications() {
           previous.config.genesisHash !== config.genesisHash
         )
           throw Error();
-        configurations.set(config.applicationId, config);
-        previous.config = config;
+        const active = {
+          ...config,
+          additionalExecutorKey: previous.config.additionalExecutorKey,
+        };
+        configurations.set(applicationId, active);
+        previous.config = active;
         continue;
       }
-      configurations.set(config.applicationId, config);
+      configurations.set(applicationId, config);
       if (!(await startup.shouldStart(config))) continue;
       if (applications.size >= 32) continue;
       const port = allocatedPorts.get(config.applicationId) ?? nextPort++;
       allocatedPorts.set(config.applicationId, port);
       const simulations = await createBundlerSimulations(config.entryPoint);
-      const rpc = createBundlerRpc(
-        () => applications.get(config.applicationId)?.config ?? config,
-      );
+      const rpc = createBundlerRpc(() => configurations.get(applicationId));
       const proxy = createServer(async (request, response) => {
         try {
           let body = '';
@@ -315,14 +342,15 @@ async function refreshApplications() {
       const alto = {
         entrypoints: config.entryPoint,
         ...simulations.configuration,
-        'executor-private-keys': config.executorKey,
+        'executor-private-keys': config.additionalExecutorKey
+          ? [config.executorKey, config.additionalExecutorKey]
+          : config.executorKey,
         'rpc-url': 'http://127.0.0.1:' + (port + 1000),
         port,
         'safe-mode': false,
         'refilling-wallets': false,
         ...bundlerNetworkProfile(config.chainId),
         'min-bundle-interval': 25,
-        'max-bundle-interval': 100,
         'block-polling-interval': 250,
         'enable-horizontal-scaling': true,
         'enable-redis-receipt-cache': true,
@@ -346,11 +374,11 @@ async function refreshApplications() {
         { stdio: 'ignore' },
       );
       const application = { config, port, proxy, child, rpc };
-      applications.set(config.applicationId, application);
-      startup.started(config.applicationId);
+      applications.set(applicationId, application);
+      startup.started(applicationId);
       const failed = () => {
-        applications.delete(config.applicationId);
-        startup.failed(config);
+        applications.delete(applicationId);
+        startup.failed(application.config);
         proxy.close();
       };
       child.once('exit', failed);

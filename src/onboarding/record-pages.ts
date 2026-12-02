@@ -28,7 +28,7 @@ export async function readRecordPage<C extends CollectionName, T>(
   project: (state: ProviderState, row: CollectionRow<C>) => T | undefined,
   guard: (state: ProviderState) => void = () => undefined,
   field?: string,
-  value?: string,
+  value?: string | readonly string[],
 ): Promise<{ items: T[]; next_cursor: string | null }> {
   const limit = input.limit ?? 50;
   if (
@@ -43,14 +43,15 @@ export async function readRecordPage<C extends CollectionName, T>(
     throw new WalletProviderError('wallet_provider_input');
   return readState(store, (state) => {
     guard(state);
-    const ids = recordPage(
-      state,
-      collection,
-      input.after,
-      limit + 1,
-      field,
-      value,
-    );
+    const ids = [
+      ...new Set(
+        (Array.isArray(value) ? value : [value]).flatMap((key) =>
+          recordPage(state, collection, input.after, limit + 1, field, key),
+        ),
+      ),
+    ]
+      .sort()
+      .slice(0, limit + 1);
     const page = ids.slice(0, limit);
     const items: T[] = [];
     for (const id of page) {
@@ -67,7 +68,7 @@ export async function* recordPages<C extends CollectionName, T>(
   project: (state: ProviderState, row: CollectionRow<C>) => T | undefined,
   guard?: (state: ProviderState) => void,
   field?: string,
-  value?: string,
+  value?: string | readonly string[],
 ): AsyncGenerator<T[]> {
   let after: string | undefined;
   do {

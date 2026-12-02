@@ -259,7 +259,7 @@ export interface WalletAttemptFailure {
  * claim must atomically bind namespace/provider/attempt and resource identities,
  * reserve the bounded usage, and commit dispatch with a fresh fencing token.
  * Identical callers share one record; mismatched request/resource reuse conflicts.
- * Only one caller may receive dispatch, including after process restart.
+ * Only one caller may hold dispatch, including after process restart.
  * Lease expiry after dispatch is unknown, never permission for another dispatch.
  *
  * complete/fail must fence the token and atomically store a terminal result and
@@ -277,6 +277,15 @@ export interface WalletAttemptJournal {
     request: WalletAttemptRequest,
     leaseToken: string,
     failure: WalletAttemptFailure,
+  ): Promise<void>;
+  /**
+   * Release the current lease after an unavailable authorization check before
+   * invoking the backend. Reclaim only the exact request with a fresh token and
+   * the original reservation. Never release a lease after invoking the backend.
+   */
+  releaseUndispatched?(
+    request: WalletAttemptRequest,
+    leaseToken: string,
   ): Promise<void>;
 }
 ```
@@ -469,6 +478,7 @@ export interface ServerOptions {
   managementReady?: () => Promise<boolean>;
   providerOrigin?: string;
   localManagementOrigin?: string;
+  /** Optional per-source HTTP quota. Omit to disable the global quota. */
   requestsPerMinute?: number;
   safeWallet?: import('../sponsorship/safe-wallet.js').SafeWalletRuntime;
   authorizationServer?: {
@@ -1797,6 +1807,12 @@ export interface ProviderState {
     string,
     import('../sponsorship/safe-wallet.js').SafeWalletAccount
   >;
+  safeWalletSetupJournals?: Record<
+    string,
+    {
+      transactions: import('../sponsorship/setup-journal.js').SetupTransaction[];
+    }
+  >;
   supportedActions?: Record<string, ApprovedCallsRecord>;
   deploymentBindings?: Record<
     string,
@@ -1806,6 +1822,7 @@ export interface ProviderState {
       binding: string;
       network?: import('../networks.js').ProviderNetwork;
       activeRevision?: string;
+      executionTransition?: import('../sponsorship/execution-transition.js').EntryPointTransition;
       uniswapXOrderPolicyRevision?: string;
       transportRevision?: string;
       networkSetRevision?: string;
@@ -2451,9 +2468,19 @@ export declare function openProviderDatabase(
     load: (
       id: string,
     ) => import('../sponsorship/admission.js').SponsorshipAdmission | null;
+    releaseUnsigned(id: string): boolean;
+    requiredFunding(
+      id: string,
+      budgetId: string,
+      funding: import('../sponsorship/funding.js').FundingReservation,
+      additionalCost: string,
+    ): bigint;
     assertFunding(
       id: string,
       snapshot: import('../sponsorship/funding.js').FundingSnapshot,
+      currentCountPolicy?: {
+        maximumPendingOperations?: number;
+      },
     ): void;
     reserve(
       input: Omit<
@@ -2482,12 +2509,33 @@ export declare function openProviderDatabase(
       token: string,
       requestHash: string,
     ): boolean;
+    releaseUndispatched(
+      id: string,
+      stage: 'stub' | 'final',
+      token: string,
+    ): void;
     complete(
       id: string,
       stage: 'stub' | 'final',
       token: string,
       result: import('../index.js').PaymasterStubV07 | null,
     ): void;
+  };
+  fundingLedger: {
+    checkpoint(
+      budgetId: string,
+    ): import('./funding-ledger.js').FundingCheckpoint | undefined;
+    candidates(
+      budgetId: string,
+      blockNumber: string,
+    ): import('./funding-ledger.js').FundingInclusion[];
+    invalidate(budgetId: string, expectedToken: string): boolean;
+    commit(
+      budgetId: string,
+      expectedToken: string | undefined,
+      snapshot: import('../sponsorship/funding.js').FundingSnapshot,
+      inclusions: readonly import('./funding-ledger.js').FundingInclusion[],
+    ): import('../sponsorship/funding.js').FundingSnapshot | undefined;
   };
   journal: import('../domain/attempt-journal.js').WalletAttemptJournal & {
     read(
@@ -2602,7 +2650,7 @@ export interface ProviderDatabaseOptions {
 
 ```ts
 /**
- * Offline, explicit schema 2-to-3 upgrade.
+ * Offline, explicit upgrade from a supported legacy schema to the current schema.
  * Stop every writer and retain a verified recovery backup first.
  */
 export declare function upgradeProviderDatabase(directory: string): {
@@ -2902,6 +2950,9 @@ export declare class ConfigurationError extends Error {
 export declare function createConfiguredProvider(
   input: unknown,
   directory?: string,
+  options?: {
+    maintenance?: (contexts: readonly NetworkContext[]) => Promise<void>;
+  },
 ): Promise<
   import('fastify').FastifyInstance<
     import('node:http').Server<
@@ -3106,6 +3157,7 @@ export declare function predictSafeAddress(
 
 ```ts
 export interface ProviderConfiguration {
+  executionScheduling?: ExecutionSchedulingConfiguration;
   walletServiceRefillLimits?: {
     network: ProviderNetwork;
     applicationId: string;
@@ -3184,6 +3236,7 @@ export interface ProviderConfiguration {
   };
   approvedCalls?: import('../execution/approved-calls.js').ApprovedCallsConfiguration;
   http?: {
+    /** Optional per-source HTTP quota. Omit to disable the global quota. */
     requestsPerMinute?: number;
     host?: '127.0.0.1' | '0.0.0.0' | '::1' | '::';
     port?: number;
@@ -3876,6 +3929,9 @@ Import from `@moovha/wallet-provider-kit/sponsorship`. [Integration guide](accou
 - [createBundlerClientV07](#createbundlerclientv07)
 - [createLocalPaymasterTransport](#createlocalpaymastertransport)
 - [createPaymasterClientV07](#createpaymasterclientv07)
+- [entryPointMigrationAction](#entrypointmigrationaction)
+- [entryPointMigrationCallData](#entrypointmigrationcalldata)
+- [EntryPointMigrationInput](#entrypointmigrationinput)
 - [initialSafeOwnerPolicy](#initialsafeownerpolicy)
 - [LocalPaymasterAuthorization](#localpaymasterauthorization)
 - [localPaymasterDeployment](#localpaymasterdeployment)
@@ -3934,7 +3990,10 @@ export interface ApplicationGasAllowance {
   funding?: {
     maximumOperationCostWei: string;
     maximumPendingWei: string;
-    maximumPendingOperations: number;
+    /** Optional explicit host count ceiling, independent of monetary limits. */
+    maximumPendingOperations?: number;
+    /** Retained service-binding compatibility; does not impose a current operation-count ceiling. */
+    legacyPendingOperationLimit?: number;
   };
 }
 ```
@@ -3982,7 +4041,7 @@ export interface BundlerConfigurationV07 {
 [Source declaration](https://github.com/Moovha/wallet-provider-kit/blob/main/src/sponsorship/bundler.ts).
 
 ```ts
-/** Fixed trusted bundler. No retries or URL selection from wallet calls. */
+/** Fixed trusted bundler. Each call makes one request to the configured endpoint. */
 export declare function createBundlerClientV07(
   config: BundlerConfigurationV07,
   domain: UserOperationDomainV07,
@@ -4029,6 +4088,48 @@ export declare function createPaymasterClientV07(
     context: PaymasterContext,
   ) => Promise<PaymasterStubV07>;
 };
+```
+
+### entryPointMigrationAction
+
+[Source declaration](https://github.com/Moovha/wallet-provider-kit/blob/main/src/sponsorship/entrypoint-migration.ts).
+
+```ts
+/** Fixed owner-authorized module replacement. The host supplies reviewed contract pins, never application-selected code. */
+export declare function entryPointMigrationAction(
+  input: EntryPointMigrationInput,
+): TypedDataAction;
+```
+
+### entryPointMigrationCallData
+
+[Source declaration](https://github.com/Moovha/wallet-provider-kit/blob/main/src/sponsorship/entrypoint-migration.ts).
+
+```ts
+/** Reject altered destinations, calls, values, signing domains and nonces before constructing the Safe transaction. */
+export declare function entryPointMigrationCallData(
+  input: EntryPointMigrationInput,
+  action: TypedDataAction,
+  signature: string,
+): string;
+```
+
+### EntryPointMigrationInput
+
+[Source declaration](https://github.com/Moovha/wallet-provider-kit/blob/main/src/sponsorship/entrypoint-migration.ts).
+
+```ts
+export interface EntryPointMigrationInput {
+  wallet: string;
+  owner: string;
+  previousModule: string;
+  module: string;
+  multiSend: string;
+  nonce: string;
+  expiresAt: string;
+  id: string;
+  network?: ProviderNetwork;
+}
 ```
 
 ### initialSafeOwnerPolicy
@@ -4384,6 +4485,8 @@ export declare class Safe4337SigningService {
     terms_hash: string;
     maximum_cost_wei: string;
   }>;
+  /** Close expired, unpublished operations without changing lifetime accounting or replaying paymaster work. */
+  releaseUnsigned(id: string): Promise<boolean>;
   executionBinding(): {
     configurationHash: string;
     submissionBinding: string | undefined;
@@ -4638,7 +4741,11 @@ export declare class Safe4337SigningService {
 ```ts
 /** Independent chain reads at a common block. Checks only the accepted ERC-4337 account configuration. */
 export declare class Safe4337Verifier {
-  constructor(config: Safe4337Acceptance, request?: typeof fetch);
+  constructor(
+    config: Safe4337Acceptance,
+    request?: typeof fetch,
+    headMode?: 'shared' | 'fresh',
+  );
   /** Read owners at a common canonical block; this observation alone authorizes no effects. */
   observeOwners(account: string): Promise<{
     blockNumber: string;
@@ -4892,7 +4999,7 @@ export interface SponsorshipConsentTerms {
 
 ```ts
 export interface UserOperationDomainV07 {
-  entryPointVersion: '0.7';
+  entryPointVersion: '0.7' | '0.9';
   entryPoint: string;
   chainId: '0x14a34' | '0x2105' | '0x1' | '0xaa36a7';
 }
@@ -4937,7 +5044,7 @@ export declare function userOperationExecutionBinding(
 [Source declaration](https://github.com/Moovha/wallet-provider-kit/blob/main/src/sponsorship/execution.ts).
 
 ```ts
-/** One durable bundler dispatch per admitted operation. Recovery only reads independent chain evidence. */
+/** Fence each dispatch of an admitted operation and reconcile uncertainty using independent chain evidence. */
 export declare class UserOperationExecutionCoordinator {
   readonly actions: SupportedActions;
   readonly signing: Safe4337SigningService;
@@ -4958,9 +5065,20 @@ export declare class UserOperationExecutionCoordinator {
   ): Promise<UserOperationExecution | null>;
   /** Prove expiry from finalized chain time and an exhaustive absence-of-execution scan, without signing or submitting. */
   reconcileSigningExpiry(id: string): Promise<boolean>;
+  finalityHint(): Promise<bigint>;
   refresh(id: string): Promise<UserOperationExecution | null>;
+  /** Read predecessor progress while tracking an already-dispatched successor. */
+  refreshPredecessorForProgress(
+    id: string,
+  ): Promise<UserOperationExecution | null>;
   /** Recheck dispatched historical operations without authorizing sponsorship, signing or submission. */
   refreshSettlement(id: string): Promise<UserOperationExecution | null>;
+  /** Read terminal evidence under current account authority after an execution-profile change. Never dispatch or refresh it. */
+  readRetained(
+    principal: VerifiedPrincipal,
+    id: string,
+    authorizeOperator?: (state: ProviderState) => void,
+  ): Promise<UserOperationExecution>;
   read(
     principal: VerifiedPrincipal,
     id: string,
@@ -4973,7 +5091,7 @@ export declare class UserOperationExecutionCoordinator {
 [Source declaration](https://github.com/Moovha/wallet-provider-kit/blob/main/src/sponsorship/user-operation.ts).
 
 ```ts
-/** EntryPoint v0.7 hashing; signatures are not accepted by this unsigned preparation profile. */
+/** Versioned EntryPoint hashing for the packed wire profile; excludes account signatures. */
 export declare function userOperationHashV07(
   input: UserOperationV07,
   domain: UserOperationDomainV07,
@@ -4987,6 +5105,14 @@ export declare function userOperationHashV07(
 ```ts
 export interface UserOperationObservation {
   state: 'pending' | 'included' | 'safe' | 'finalized' | 'reorged' | 'expired';
+  /** Read-only absence-scan progress; grants no nonce or funding release. */
+  expiryScan?: {
+    verificationHash: string;
+    finalizedBlock: string;
+    blockHash: string;
+    blockTimestamp: string;
+    nextBlock: string;
+  };
   expiry?: {
     validUntil: string;
     finalizedBlock: string;
@@ -4994,6 +5120,8 @@ export interface UserOperationObservation {
     blockTimestamp: string;
   };
   receipt?: WalletCallsReceipt;
+  /** Binds the verified receipt to the operation and receipt-verifier inputs. */
+  receiptEvidence?: string;
   actualGasCost?: string;
   actualGasUsed?: string;
   observedAt: string;
@@ -5013,11 +5141,17 @@ export declare class UserOperationReceiptObserver {
     maxLogRange: number,
     request?: typeof fetch,
   );
+  /** Advisory only; actual settlement still verifies the exact canonical operation and receipt. */
+  finalityHint(): Promise<bigint>;
   anchor(): Promise<string>;
+  /** Only for tracking a successor that already has a durable dispatch. */
+  hasCurrentProgressSample(plan: UserOperationExecution): boolean;
+  /** Verify operation evidence; an optional lazy bundler lookup supplies only a transaction hint. */
   observe(
     plan: UserOperationExecution,
     maximumCostWei: string,
     hint?: string,
+    lookupHint?: () => Promise<string | undefined>,
   ): Promise<UserOperationObservation>;
 }
 ```
@@ -5027,7 +5161,7 @@ export declare class UserOperationReceiptObserver {
 [Source declaration](https://github.com/Moovha/wallet-provider-kit/blob/main/src/sponsorship/user-operation.ts).
 
 ```ts
-/** Deployed-account, EntryPoint v0.7 wire profile. No factories or EIP-7702 delegation. */
+/** Packed deployed-account wire fields shared by EntryPoint 0.7 and 0.9. No factories or EIP-7702 delegation. */
 export interface UserOperationV07 {
   sender: string;
   nonce: string;
@@ -5058,8 +5192,10 @@ export interface UserOperationWalletCallsConfiguration {
     | 'maxFeePerGas'
     | 'maxPriorityFeePerGas'
   >;
-  maxDepthPerSafe: number;
-  maxWaitSeconds: number;
+  /** Optional host queue quota; omitted queues wait durably without a depth quota. */
+  maxDepthPerSafe?: number;
+  /** Optional unsigned queue deadline. Signed validity remains independently bounded. */
+  maxWaitSeconds?: number;
   pollIntervalSeconds: number;
   maxConcurrentAccounts?: number;
   maxDepthTotal?: number;
@@ -5083,7 +5219,8 @@ export declare class UserOperationWalletCallsDriver implements WalletCallsDriver
           Pick<UserOperationV07, 'maxFeePerGas' | 'maxPriorityFeePerGas'>
         >)
       | undefined,
-    prepareWork?: ((work: () => Promise<void>) => Promise<void>) | undefined,
+    prepareWork?:
+      ((work: () => Promise<void>) => Promise<void | boolean>) | undefined,
     estimateOperation?:
       ((operation: UserOperationV07) => Promise<UserOperationV07>) | undefined,
     wake?: ((delay: number) => void) | undefined,

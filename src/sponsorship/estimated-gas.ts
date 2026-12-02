@@ -100,6 +100,12 @@ export function applyEstimatedUserOperationGas(
   return gas;
 }
 
+export class PaymasterEstimateFundingError extends WalletProviderError {
+  constructor() {
+    super('wallet_provider_unavailable', 'not_dispatched');
+  }
+}
+
 /** Only an authenticated, correlated pre-dispatch execution-revert response is terminal. */
 export function readUserOperationGasEstimate(
   ok: boolean,
@@ -114,10 +120,15 @@ export function readUserOperationGasEstimate(
     body.jsonrpc === '2.0' &&
     body.id === id &&
     !Object.hasOwn(body, 'result') &&
-    object(body.error) &&
-    body.error.code === -32521
-  )
-    throw new WalletProviderError('wallet_provider_rejected', 'not_dispatched');
+    object(body.error)
+  ) {
+    if (body.error.code === -32521)
+      throw new WalletProviderError(
+        'wallet_provider_rejected',
+        'not_dispatched',
+      );
+    if (body.error.code === -32508) throw new PaymasterEstimateFundingError();
+  }
   if (
     !ok ||
     !object(body) ||

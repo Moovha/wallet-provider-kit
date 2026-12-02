@@ -2,6 +2,7 @@ export { upgradeProviderDatabase } from './upgrade.js';
 import { providerNetwork, type ProviderNetwork } from '../networks.js';
 import { ensureAssetBudget } from './asset-budgets.js';
 export { assetBudgetId } from './asset-budgets.js';
+import { sqliteFundingLedger } from './funding-ledger.js';
 import { sqliteSponsorshipStore } from './sponsorship.js';
 import type {
   WalletAttemptRequest,
@@ -97,6 +98,7 @@ export function openProviderDatabase(options: ProviderDatabaseOptions) {
     },
     onboardingStore: sqliteOnboardingStore(connection, options.networkScope),
     sponsorship: sqliteSponsorshipStore(connection),
+    fundingLedger: sqliteFundingLedger(connection),
     journal: sqliteJournal(connection),
     ready: () => connection.ready(),
     close: () => connection.close(),

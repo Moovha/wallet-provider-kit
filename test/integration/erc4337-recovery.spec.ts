@@ -21,6 +21,7 @@ import {
   type InterfaceAbi,
 } from 'ethers';
 import { fixture } from '../helpers/safe-4337.js';
+import { WalletProviderError } from '../../src/domain/signing.js';
 import { bundlerStoreImage } from '../../src/sponsorship/images.js';
 import {
   localPaymasterDeployment,
@@ -443,6 +444,7 @@ it('stays RPC-idle before a real Safe operation and recovers a lost response acr
   };
   const budget = '100000000000000000';
   let sponsorshipSigns = 0;
+  let failPaymasterAuthority = true;
   const localTransport = createLocalPaymasterTransport(
     {
       domain: {
@@ -456,7 +458,22 @@ it('stays RPC-idle before a real Safe operation and recovers a lost response acr
       maximumPostOpGas: '0x186a0',
       maximumCostWei: budget,
       l1FeeReserveWei: '0',
-      authorize: (request) => f.service.authorizeLocalPaymaster(request),
+      authorize: async (request) => {
+        if (!failPaymasterAuthority)
+          return f.service.authorizeLocalPaymaster(request);
+        failPaymasterAuthority = false;
+        f.state.consentHook = async () => {
+          throw new WalletProviderError(
+            'wallet_provider_unavailable',
+            'unknown',
+          );
+        };
+        try {
+          return await f.service.authorizeLocalPaymaster(request);
+        } finally {
+          f.state.consentHook = undefined;
+        }
+      },
       sign: (hash) => {
         sponsorshipSigns++;
         return paymasterSigner.signMessage(getBytes(hash));
@@ -565,6 +582,15 @@ it('stays RPC-idle before a real Safe operation and recovers a lost response acr
     ],
   );
   await ports.driver.runOnce();
+  expect(failPaymasterAuthority).toBe(false);
+  expect(sponsorshipSigns).toBe(0);
+  expect(f.state.signs).toBe(0);
+  expect(sends).toBe(0);
+  const [admission] = await f.onboarding.store.transaction((state) =>
+    Object.values(state.sponsorships ?? {}),
+  );
+  expect(admission?.phases.stub?.state).toBe('not_dispatched');
+  await ports.driver.runOnce();
   const progress = await f.onboarding.store.transaction((s) =>
     Object.values(s.userOperationBatches ?? {}).map((batch) => ({
       stage: batch.stage,
@@ -578,6 +604,7 @@ it('stays RPC-idle before a real Safe operation and recovers a lost response acr
   );
   expect(executions).toHaveLength(1);
   const plan = executions[0];
+  expect(plan.operationId).toBe(admission.id);
   expect(plan.userOperationHash).toBe(
     await entryPoint.getUserOpHash(packedUserOperation(plan.operation)),
   );

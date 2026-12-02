@@ -9,6 +9,7 @@ import {
   openProviderDatabase,
   type ProviderDatabase,
 } from '../../src/storage/index.js';
+import { openProviderDatabaseWithReadAhead } from '../../src/storage/open-with-read-ahead.js';
 import { OnboardingService } from '../../src/onboarding/service.js';
 import { SupportedActions } from '../../src/deployment/actions.js';
 import {
@@ -32,6 +33,7 @@ import {
 } from '../../src/sponsorship/index.js';
 import type { AuthorityContext } from '../../src/domain/principal.js';
 import type { WalletSigningProvider } from '../../src/domain/signing.js';
+import { safeStateReaderCode } from '../../src/execution/safe-state-reader.generated.js';
 
 const dirs: string[] = [];
 export const dbs: ProviderDatabase[] = [];
@@ -43,6 +45,9 @@ afterEach(async () => {
 const code = '0x6001600055',
   codeHash = keccak256(code);
 const iface = new Interface(['function work(uint256)']);
+const aggregateStateReader = new Interface([
+  'function inspect4337((address wallet,address singleton,address owner,address module,address entryPoint) profile,address[] targets,bytes32[] hashes,bool[] allowEmpty) view returns(uint256)',
+]);
 const moduleInterface = new Interface([
   'function SUPPORTED_ENTRYPOINT() view returns(address)',
 ]);
@@ -65,10 +70,14 @@ export async function fixture(
     target: PinnedContract;
     account: Omit<SafeAccountBinding, 'accountId'>;
     multiSend: PinnedContract;
+    additionalCalls?: { target: PinnedContract; signature: string }[];
+    maximumNativeTransferWei?: string;
     request: typeof fetch;
     maximumGasBudgetWei: string;
   },
   ownerAdministration = false,
+  authorityWindow?: { claimAgeSeconds: number; accessSeconds: number },
+  safeOnlyWallet = false,
 ) {
   const directory = await mkdtemp(join(tmpdir(), 'wpk-as2-'));
   dirs.push(directory);
@@ -163,6 +172,12 @@ export async function fixture(
       },
     ],
   };
+  if (authorityWindow) {
+    policy.access!.maxAgeDays = Math.ceil(
+      authorityWindow.accessSeconds / 86400,
+    );
+    policy.identity!.maxAgeDays = policy.access!.maxAgeDays;
+  }
   if (ownerAdministration)
     policy.applications[0].permissions!.push('owners:manage');
   if (multipleWallets)
@@ -192,6 +207,7 @@ export async function fixture(
     backend,
     'financial-terms',
     true,
+    safeOnlyWallet,
   );
   await db.onboardingStore.transaction((s) => {
     s.deploymentBindings = {
@@ -231,14 +247,14 @@ export async function fixture(
               {
                 address: nativeRecipient,
                 code_hash: keccak256('0x'),
-                maximum_value_wei: '5',
+                maximum_value_wei: chain?.maximumNativeTransferWei ?? '5',
               },
             ],
           }
         : {}),
       ...(adapters ? { call_adapters: adapters } : {}),
-      maximum_calls: 2,
-      maximum_native_value_wei: '10',
+      maximum_calls: chain?.additionalCalls?.length ? 4 : 2,
+      maximum_native_value_wei: chain?.maximumNativeTransferWei ?? '10',
       max_validity_seconds: 120,
       contracts: [
         {
@@ -253,59 +269,76 @@ export async function fixture(
             },
           ],
         },
+        ...(chain?.additionalCalls ?? []).map(({ target, signature }) => ({
+          address: target.address,
+          code_hash: target.codeHash,
+          methods: [{ signature, maximum_value_wei: '0' }],
+        })),
       ],
       claim_requirements: [
-        { name: 'country', allowed_values: ['ZA'], max_age_seconds: 300 },
+        {
+          name: 'country',
+          allowed_values: ['ZA'],
+          max_age_seconds: authorityWindow?.claimAgeSeconds ?? 300,
+        },
       ],
     },
   });
   await runtime.publish(operatorContext, proposal.proposal_id, '0');
-  const access = await onboarding.applicationAccessPolicy(principal);
-  const grant = await onboarding.request(
-    { ...context, idempotencyKey: randomUUID() },
-    {
-      mode: 'create',
-      authorization_details: [
-        {
-          type: 'https://moovha.com/wallet/account-access',
-          actions: [
-            'account:read',
-            'contracts:request',
-            ...(ownerAdministration ? ['owners:manage' as const] : []),
-          ],
-        },
-      ],
-      user: {
-        id: 'owner',
-        identity: {
-          reference: 'offline',
-          level: 'verified',
-          verified_at: new Date(Date.now() - 1000).toISOString(),
-          fields: {
-            country: 'ZA',
-            ...(sharing
-              ? {
-                  identity_number: '0000000000001',
-                  document_type: 'national_id',
-                  issuing_country: 'ZA',
-                }
-              : {}),
+  const requestFixtureWallet = async (userId: string) => {
+    const access = await onboarding.applicationAccessPolicy(principal);
+    const grant = await onboarding.request(
+      { ...context, idempotencyKey: randomUUID() },
+      {
+        mode: 'create',
+        authorization_details: [
+          {
+            type: 'https://moovha.com/wallet/account-access',
+            actions: [
+              'account:read',
+              'contracts:request',
+              ...(ownerAdministration ? ['owners:manage' as const] : []),
+            ],
+          },
+        ],
+        user: {
+          id: userId,
+          identity: {
+            reference: userId === 'owner' ? 'offline' : 'offline-' + userId,
+            level: 'verified',
+            verified_at: new Date(Date.now() - 1000).toISOString(),
+            fields: {
+              country: 'ZA',
+              ...(sharing
+                ? {
+                    identity_number: '0000000000001',
+                    document_type: 'national_id',
+                    issuing_country: 'ZA',
+                  }
+                : {}),
+            },
+          },
+          consent: {
+            reference:
+              userId === 'owner' ? 'contract-consent' : 'consent-' + userId,
+            granted_at: new Date(Date.now() - 1000).toISOString(),
+            expires_at: new Date(
+              Date.now() + (authorityWindow?.accessSeconds ?? 86400) * 1000,
+            ).toISOString(),
+            policy_revision: access.policy_revision,
+            action_policy_revision: access.action_policy_revision,
           },
         },
-        consent: {
-          reference: 'contract-consent',
-          granted_at: new Date(Date.now() - 1000).toISOString(),
-          expires_at: new Date(Date.now() + 86400000).toISOString(),
-          policy_revision: access.policy_revision,
-          action_policy_revision: access.action_policy_revision,
-        },
       },
-    },
-  );
+    );
+    // The fixture supplies a private signer without creating or exporting live keys.
+    await db.onboardingStore.transaction((s) => {
+      s.accounts[grant.account_id!].address = wallet.address;
+    });
+    return grant;
+  };
+  const grant = await requestFixtureWallet('owner');
   const accountId = grant.account_id!;
-  await db.onboardingStore.transaction((s) => {
-    s.accounts[accountId].address = wallet.address;
-  });
   const basePolicy: ApprovedCallPolicy = {
     mechanism: 'safe-1.4.1',
     ...(adapters ? { adapters } : {}),
@@ -323,6 +356,14 @@ export async function fixture(
         ],
         maximumValueWei: '10',
       },
+      ...(chain?.additionalCalls ?? []).map(({ target, signature }) => ({
+        ...target,
+        selectors: [
+          new Interface([`function ${signature}`]).getFunction(signature)!
+            .selector,
+        ],
+        maximumValueWei: '0',
+      })),
     ],
     ...(nativeRecipient
       ? {
@@ -331,13 +372,13 @@ export async function fixture(
               {
                 address: nativeRecipient,
                 codeHash: keccak256('0x'),
-                maximumValueWei: '5',
+                maximumValueWei: chain?.maximumNativeTransferWei ?? '5',
               },
             ],
           },
         }
       : {}),
-    maximumNativeValueWei: '10',
+    maximumNativeValueWei: chain?.maximumNativeTransferWei ?? '10',
     lifetimeOperations: '3',
     swaps: [],
     vaults: [],
@@ -447,7 +488,18 @@ export async function fixture(
           : zeroPadValue('0x00', 32);
     else if (method === 'eth_call') {
       const data = params[0].data;
-      if (data === moduleInterface.encodeFunctionData('SUPPORTED_ENTRYPOINT'))
+      if (
+        params[2]?.[params[0].to]?.code === safeStateReaderCode &&
+        data.startsWith(
+          aggregateStateReader.getFunction('inspect4337')!.selector,
+        )
+      )
+        result = aggregateStateReader.encodeFunctionResult('inspect4337', [
+          state.nonce,
+        ]);
+      else if (
+        data === moduleInterface.encodeFunctionData('SUPPORTED_ENTRYPOINT')
+      )
         result = moduleInterface.encodeFunctionResult('SUPPORTED_ENTRYPOINT', [
           config.acceptance.domain.entryPoint,
         ]);
@@ -564,8 +616,11 @@ export async function fixture(
     );
   let service = compose();
   async function restart() {
+    const started = performance.now();
     db.close();
-    db = openProviderDatabase({ directory });
+    const closed = performance.now();
+    db = await openProviderDatabaseWithReadAhead({ directory });
+    const reopened = performance.now();
     dbs.push(db);
     onboarding = new OnboardingService(
       policy,
@@ -574,6 +629,7 @@ export async function fixture(
       backend,
       'financial-terms',
       true,
+      safeOnlyWallet,
     );
     actions = new SupportedActions(onboarding, db, 'active-1', {
       policy: basePolicy,
@@ -586,6 +642,11 @@ export async function fixture(
       'active-1',
     );
     service = compose();
+    return {
+      storageClose: closed - started,
+      storageOpen: reopened - closed,
+      serviceRestore: performance.now() - reopened,
+    };
   }
   const source = () => actions.requestCalls(context, input, async () => '0');
   return {
@@ -608,6 +669,7 @@ export async function fixture(
     context,
     operatorContext,
     grant,
+    requestFixtureWallet,
     state,
     operation,
     input,

@@ -1,4 +1,4 @@
-/** Select fee accounting from the server-bound chain, never from an application request. */
+/** Select the fee and bundling profile for the server-bound chain. */
 export function bundlerNetworkProfile(chainId) {
   // Alto refreshes fees on demand when the interval is zero. Idle instances do no fee polling.
   if (chainId === '0xaa36a7' || chainId === '0x1')
@@ -6,12 +6,14 @@ export function bundlerNetworkProfile(chainId) {
       'chain-type': 'default',
       'block-time': 12000,
       'gas-price-refresh-interval': 0,
+      'max-bundle-interval': 100,
     };
   if (chainId === '0x14a34' || chainId === '0x2105')
     return {
       'chain-type': 'op-stack',
       'block-time': 2000,
       'gas-price-refresh-interval': 0,
+      'max-bundle-interval': 50,
     };
   throw Error('Unsupported private bundler chain');
 }

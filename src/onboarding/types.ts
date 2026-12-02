@@ -316,6 +316,12 @@ export interface ProviderState {
     string,
     import('../sponsorship/safe-wallet.js').SafeWalletAccount
   >;
+  safeWalletSetupJournals?: Record<
+    string,
+    {
+      transactions: import('../sponsorship/setup-journal.js').SetupTransaction[];
+    }
+  >;
   supportedActions?: Record<string, ApprovedCallsRecord>;
   deploymentBindings?: Record<
     string,
@@ -325,6 +331,7 @@ export interface ProviderState {
       binding: string;
       network?: import('../networks.js').ProviderNetwork;
       activeRevision?: string;
+      executionTransition?: import('../sponsorship/execution-transition.js').EntryPointTransition;
       uniswapXOrderPolicyRevision?: string;
       transportRevision?: string;
       networkSetRevision?: string;

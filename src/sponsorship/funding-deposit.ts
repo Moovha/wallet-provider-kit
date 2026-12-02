@@ -75,6 +75,7 @@ export class FundingDepositReader {
     const value = {
       balanceWei: balance.toString(),
       blockNumber,
+      blockHash,
       checkedAt: new Date().toISOString(),
     };
     if (!snapshots.has(key) && snapshots.size >= 128)

@@ -49,6 +49,7 @@ import {
 } from './safe-op.js';
 import type { SponsorshipAdmission } from './admission.js';
 import {
+  LocalPaymasterAuthorizationUnavailable,
   localPaymasterUrl,
   type LocalPaymasterAuthorization,
 } from './local-paymaster.js';
@@ -124,6 +125,17 @@ export class Safe4337SigningService {
     const financialConfiguration = structuredClone(this.config);
     for (const account of financialConfiguration.basePolicy.accounts)
       delete account.ownerPolicy;
+    for (const sponsor of financialConfiguration.sponsors) {
+      if (sponsor.funding) {
+        const legacy = sponsor.funding.legacyPendingOperationLimit;
+        delete sponsor.funding.legacyPendingOperationLimit;
+        if (
+          legacy !== undefined &&
+          sponsor.funding.maximumPendingOperations === undefined
+        )
+          sponsor.funding.maximumPendingOperations = legacy;
+      }
+    }
     delete financialConfiguration.acceptance.aggregateReads;
     delete financialConfiguration.acceptance.observationRpcUrls;
     this.configurationHash = fingerprint([
@@ -172,6 +184,17 @@ export class Safe4337SigningService {
       expiresAt,
     );
     return this.admit(context, source.action_id, operation);
+  }
+  /** Close expired, unpublished operations without changing lifetime accounting or replaying paymaster work. */
+  async releaseUnsigned(id: string) {
+    return this.actions.onboarding.store.transaction((state) => {
+      if (
+        getRecord(state, 'deploymentBindings', 'service-v1')?.activeRevision !==
+        this.actions.revision
+      )
+        deny();
+      return this.database.sponsorship.releaseUnsigned(id);
+    });
   }
   executionBinding() {
     return {
@@ -262,7 +285,16 @@ export class Safe4337SigningService {
       request.maximumCostWei !== record.maximumCostWei
     )
       deny();
-    await this.current(record.context, record, false);
+    try {
+      await this.current(record.context, record, false);
+    } catch (error) {
+      if (
+        error instanceof WalletProviderError &&
+        error.code === 'wallet_provider_unavailable'
+      )
+        throw new LocalPaymasterAuthorizationUnavailable();
+      throw error;
+    }
     await this.actions.withAuthorizedCalls(record.context.principal, id, () => {
       const phase = this.load(id).phases[stage] ?? deny();
       return this.database.sponsorship.assertDispatch(
@@ -417,7 +449,14 @@ export class Safe4337SigningService {
     if (record.funding) {
       if (!consent.funding) deny();
       await this.actions.withAuthorizedCalls(context.principal, record.id, () =>
-        this.database.sponsorship.assertFunding(record.id, consent!.funding!),
+        this.database.sponsorship.assertFunding(
+          record.id,
+          consent!.funding!,
+          applicationGasFunding(
+            this.config.sponsors,
+            context.principal.clientId,
+          ),
+        ),
       );
     }
     // Re-read current owner, claims, grant, publication and deployment after external reads.
@@ -578,8 +617,12 @@ export class Safe4337SigningService {
                 funding: {
                   ...consent!.funding!,
                   maximumPendingWei: fundingPolicy.maximumPendingWei,
-                  maximumPendingOperations:
-                    fundingPolicy.maximumPendingOperations,
+                  ...(fundingPolicy.maximumPendingOperations !== undefined
+                    ? {
+                        maximumPendingOperations:
+                          fundingPolicy.maximumPendingOperations,
+                      }
+                    : {}),
                   accountingOnly: lifetimeBudget === undefined,
                 },
               }
@@ -612,6 +655,7 @@ export class Safe4337SigningService {
       () => this.database.sponsorship.claim(id, stage, requestHash),
     );
     if (claim.state === 'succeeded') return claim.result;
+    let requestAuthorized = false;
     const client = createPaymasterClientV07(
       {
         ...this.config.paymaster,
@@ -626,14 +670,18 @@ export class Safe4337SigningService {
           )
             deny();
           await this.current(context, this.load(id), false);
-          return this.actions.withAuthorizedCalls(context.principal, id, () =>
-            this.database.sponsorship.assertDispatch(
-              id,
-              stage,
-              claim.token,
-              requestHash,
-            ),
+          requestAuthorized = await this.actions.withAuthorizedCalls(
+            context.principal,
+            id,
+            () =>
+              this.database.sponsorship.assertDispatch(
+                id,
+                stage,
+                claim.token,
+                requestHash,
+              ),
           );
+          return requestAuthorized;
         },
       },
       this.request,
@@ -651,7 +699,17 @@ export class Safe4337SigningService {
       this.database.sponsorship.complete(id, stage, claim.token, result);
       return result;
     } catch (error) {
-      this.database.sponsorship.complete(id, stage, claim.token, null);
+      if (!requestAuthorized) {
+        // The client requires authorization before invoking its transport.
+        this.database.sponsorship.releaseUndispatched(id, stage, claim.token);
+        if (error instanceof WalletProviderError)
+          throw new WalletProviderError(error.code, 'not_dispatched');
+      } else if (
+        this.config.paymaster.url === localPaymasterUrl &&
+        error instanceof LocalPaymasterAuthorizationUnavailable
+      )
+        this.database.sponsorship.releaseUndispatched(id, stage, claim.token);
+      else this.database.sponsorship.complete(id, stage, claim.token, null);
       throw error;
     }
   }

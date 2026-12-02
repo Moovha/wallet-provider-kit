@@ -2,6 +2,7 @@ import { expect, it } from 'vitest';
 import {
   infrastructureFundingPlan,
   percentageFundingPlan,
+  splitExecutorRefill,
 } from '../src/sponsorship/infrastructure-funding.js';
 it('distinguishes target balances, funding liquidity and authorized infrastructure headroom', () => {
   const input = {
@@ -27,6 +28,25 @@ it('distinguishes target balances, funding liquidity and authorized infrastructu
   expect(
     infrastructureFundingPlan({ ...input, deposit: 60n, executor: 30n }).status,
   ).toBe('ready');
+});
+
+it('funds each fixed target and splits only the approved percentage allotment', () => {
+  expect(
+    infrastructureFundingPlan(
+      {
+        deposit: 10n,
+        depositTarget: 10n,
+        executor: [60n, 0n],
+        executorTarget: 30n,
+        funding: 100n,
+        allowance: 25n,
+      },
+      5000,
+    ),
+  ).toEqual({ deposit: 0n, executor: 30n, status: 'limit-reached' });
+  expect(splitExecutorRefill(25n, [30n, 0n])).toEqual([0n, 25n]);
+  expect(splitExecutorRefill(51n, [30n, 0n])).toEqual([10n, 41n]);
+  expect(splitExecutorRefill(51n, [0n, 30n])).toEqual([41n, 10n]);
 });
 
 import { Interface } from 'ethers';
@@ -62,7 +82,7 @@ it('reports infeasible refills before fee estimates or dispatch and keeps fundin
     domain: { entryPoint: '0x' + '11'.repeat(20) },
     fundingObservations: new Map(),
     recoverSetup: async () => {},
-    current: async () => ({
+    currentWithSetup: async () => ({
       paymaster: { address: '0x' + '22'.repeat(20) },
       executor: { address: 'executor' },
       fundingAddress: 'funding',
@@ -195,7 +215,7 @@ it('denies spending protected reserves before signing or broadcasting', async ()
       },
     },
     domain: { entryPoint: 'entry' },
-    current: async () => ({
+    currentWithSetup: async () => ({
       fundingAddress: 'funding',
       executor: { address: 'executor' },
       paymaster: { address: '0x' + '22'.repeat(20) },
@@ -276,7 +296,7 @@ it('retains current estimated refill fees before calculating percentage funding 
     assertRecoveryRecipe: vi.fn(),
     fundingObservations: new Map(),
     recoverSetup: async () => {},
-    current: async () => ({
+    currentWithSetup: async () => ({
       paymaster: { address: '0x' + '22'.repeat(20) },
       executor: { address: 'executor' },
       fundingAddress: 'funding',
@@ -350,7 +370,7 @@ it('retains a spendable provisioning allocation separately from the protected re
   Object.assign(runtime, {
     config: { safeWallet: { fundingAllocation: policy } },
     domain: { entryPoint: 'entry' },
-    current: async () => ({
+    currentWithSetup: async () => ({
       fundingAddress: 'funding',
       executor: { address: 'executor' },
       paymaster: { address: '0x' + '22'.repeat(20) },
@@ -434,4 +454,73 @@ it('applies the same hysteresis to percentage allocation without changing reserv
   expect(low.deposit).toBeGreaterThan(0n);
   expect(low.executor).toBe(0n);
   expect(low.reserve).toBeGreaterThanOrEqual(100n);
+});
+
+it('raises the paymaster refill target for pending commitments while preserving infrastructure limits', async () => {
+  const runtime = Object.create(SafeWalletRuntime.prototype);
+  const abi = new Interface([
+    'function balanceOf(address) view returns(uint256)',
+  ]);
+  let deposit = 60n,
+    allowance = 100n;
+  const send = vi.fn(async (_id, _purpose, transfer) => {
+    deposit += BigInt(transfer.value);
+  });
+  Object.assign(runtime, {
+    config: {
+      safeWallet: {
+        maximumSetupCostWei: '100',
+        paymasterDepositWei: '60',
+        executorBalanceWei: '30',
+      },
+    },
+    resources: {
+      acceptedSponsorship: async () => ({
+        value: {
+          account_model: 'provider-controlled-user-safe',
+          funding_mode: 'balance',
+        },
+      }),
+    },
+    fundingObservations: new Map(),
+    domain: { entryPoint: '0x' + '11'.repeat(20) },
+    recoverSetup: async () => {},
+    currentWithSetup: async () => ({
+      paymaster: { address: '0x' + '22'.repeat(20) },
+      executor: { address: 'executor' },
+      fundingAddress: 'funding',
+      transactions: [
+        {
+          included: false,
+          purpose: 'old-other-setup',
+          maximumCostWei: (100n - allowance).toString(),
+        },
+      ],
+    }),
+    reader: async () => ({
+      call: async (method: string, params: unknown[]) =>
+        method === 'eth_call'
+          ? abi.encodeFunctionResult('balanceOf', [deposit])
+          : params[0] === 'executor'
+            ? '30'
+            : '100',
+    }),
+    send,
+  });
+  await runtime.replenish('app', true, 80n);
+  expect(send).toHaveBeenCalledExactlyOnceWith(
+    'app',
+    'paymaster-deposit-0',
+    expect.objectContaining({ value: '20' }),
+  );
+  expect(deposit).toBe(80n);
+  send.mockClear();
+  await runtime.replenish('app', true, 80n);
+  expect(send).not.toHaveBeenCalled();
+  deposit = 60n;
+  allowance = 10n;
+  await expect(runtime.replenish('app', true, 80n)).rejects.toMatchObject({
+    reason: 'limit-reached',
+  });
+  expect(send).not.toHaveBeenCalled();
 });

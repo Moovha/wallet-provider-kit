@@ -1,8 +1,12 @@
+import { canonicalHash } from '../src/domain/canonical.js';
+import { randomUUID } from 'node:crypto';
+import { StorageConnection } from '../src/storage/connection.js';
+import { rpcCapacity } from '../src/execution/rpc-capacity.js';
 import { WalletProviderError } from '../src/domain/signing.js';
 import type { UserOperationV07 } from '../src/sponsorship/user-operation.js';
 import { NetworkFeeLimitError } from '../src/execution/network-fees.js';
 import { pendingFunding } from '../src/sponsorship/funding.js';
-import { describe, it, expect, vi } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import { Wallet, toQuantity, ZeroAddress } from 'ethers';
 import { fixture } from './helpers/safe-4337.js';
 import { WalletCallsService } from '../src/wallet-calls/service.js';
@@ -19,6 +23,12 @@ import {
   UserOperationReceiptObserver,
   entryPointV07Interface as ep,
 } from '../src/sponsorship/receipts.js';
+import { Safe4337Verifier } from '../src/sponsorship/verifier.js';
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
 
 const bundler: BundlerConfigurationV07 = {
   profile: 'safe4337-bundler-v07',
@@ -36,6 +46,11 @@ async function setup(
     maxPriorityFeePerGas: string;
   }>,
   estimate?: (operation: UserOperationV07) => Promise<UserOperationV07>,
+  options: {
+    durable?: boolean;
+    preparation?: (work: () => Promise<void>) => Promise<void | boolean>;
+    aggregateReads?: boolean;
+  } = {},
 ) {
   const nativeRecipient = native ? Wallet.createRandom().address : undefined;
   const f = await fixture((c) => {
@@ -44,6 +59,7 @@ async function setup(
       c.acceptance.rpcVerification = 'single';
       c.acceptance.rpcUrls = [c.acceptance.rpcUrls[0]];
     }
+    if (options.aggregateReads) c.acceptance.aggregateReads = true;
     c.sponsors[0].lifetimeBudgetWei = lifetimeBudgetWei;
   }, nativeRecipient);
   (f.context.principal.scopes as string[]).push(
@@ -53,9 +69,13 @@ async function setup(
   const s = {
     sends: 0,
     lost: false,
+    paymasterFundingRejected: false,
     included: false,
+    includedNonce: undefined as string | undefined,
     success: true,
     finalized: false,
+    confidenceUnavailable: false,
+    confidenceContradictory: false,
     reorg: false,
     badPayload: false,
     badCost: false,
@@ -154,6 +174,9 @@ async function setup(
     const body = JSON.parse(String(options?.body)),
       { method, params } = body;
     const origin = new URL(String(url)).origin;
+    const included =
+      s.included &&
+      (!s.includedNonce || s.includedNonce === s.operation?.nonce);
     let result: unknown;
     if (origin === 'https://bundler.example.test') {
       if (method === 'eth_chainId') result = '0x14a34';
@@ -163,6 +186,12 @@ async function setup(
         s.sends++;
         s.operation = params[0];
         if (s.lost) throw new Error('Lost reply');
+        if (s.paymasterFundingRejected)
+          return Response.json({
+            jsonrpc: '2.0',
+            id: body.id,
+            error: { code: -32508, message: 'Paymaster deposit too low' },
+          });
         result = signedUserOperationHash(
           s.operation!,
           f.config.acceptance.domain,
@@ -176,16 +205,25 @@ async function setup(
     else if (
       method === 'eth_getBlockByNumber' &&
       ['safe', 'finalized'].includes(params[0])
-    )
-      result = { number: s.finalized ? '0x64' : '0x63', hash: blockHash };
-    else if (
+    ) {
+      if (s.confidenceUnavailable) result = null;
+      else
+        result = {
+          number: s.confidenceContradictory
+            ? '0x65'
+            : s.finalized
+              ? '0x64'
+              : '0x63',
+          hash: blockHash,
+        };
+    } else if (
       method === 'eth_getBlockByNumber' &&
       params[0] === '0x64' &&
       s.reorg
     )
       result = { number: '0x64', hash: '0x' + 'f'.repeat(64) };
     else if (method === 'eth_getLogs')
-      result = s.included
+      result = included
         ? [
             {
               transactionHash: txHash,
@@ -201,9 +239,9 @@ async function setup(
           ]
         : [];
     else if (method === 'eth_getTransactionReceipt')
-      result = s.included ? evidence().receipt : null;
+      result = included ? evidence().receipt : null;
     else if (method === 'eth_getTransactionByHash')
-      result = s.included ? evidence().tx : null;
+      result = included ? evidence().tx : null;
     else return f.request(url, options);
     if (
       s.mismatch &&
@@ -243,12 +281,11 @@ async function setup(
           maxFeePerGas,
           maxPriorityFeePerGas,
         },
-        maxDepthPerSafe: 3,
-        maxWaitSeconds: 60,
+        ...(options.durable ? {} : { maxDepthPerSafe: 3, maxWaitSeconds: 60 }),
         pollIntervalSeconds: 5,
       },
       networkFees,
-      undefined,
+      options.preparation,
       estimate,
     );
     return {
@@ -296,6 +333,14 @@ async function setup(
     },
     submit,
     status,
+    nextHead(nonce: number) {
+      f.state.nonce = nonce;
+      f.state.mutate = (method, result, params) =>
+        method === 'eth_getBlockByNumber' &&
+        (params[0] === 'latest' || params[0] === '0x65')
+          ? { number: '0x65', hash: '0x' + 'd'.repeat(64) }
+          : result;
+    },
     async restart() {
       await f.restart();
       ports = compose();
@@ -304,6 +349,96 @@ async function setup(
 }
 
 describe('ERC-4337 wallet calls durable submission and independent receipt recovery', () => {
+  it.each(['unavailable', 'contradictory'] as const)(
+    'keeps verified inclusion available when confidence tags are %s',
+    async (confidence) => {
+      const t = await setup();
+      await t.submit();
+      await t.ports.driver.runOnce();
+      t.s.included = true;
+      t.s.confidenceUnavailable = confidence === 'unavailable';
+      t.s.confidenceContradictory = confidence === 'contradictory';
+      await t.ports.driver.runOnce();
+      expect(await t.status()).toMatchObject({ status: 200 });
+      const plan = await t.f.onboarding.store.transaction(
+        (state) => Object.values(state.userOperationExecutions!)[0],
+      );
+      expect(plan.observation.state).toBe('included');
+      expect(await t.ports.execution.finalityHint()).toBe(0n);
+      expect(t.s.sends).toBe(1);
+      expect(t.f.state.signs).toBe(1);
+    },
+  );
+
+  it('reads terminal receipt evidence after a signing-profile change without redispatch and denies pending or foreign history', async () => {
+    const t = await setup();
+    await t.submit();
+    await t.ports.driver.runOnce();
+    t.s.included = true;
+    t.s.finalized = true;
+    await t.ports.driver.runOnce();
+    const plan = await t.f.onboarding.store.transaction(
+      (state) => Object.values(state.userOperationExecutions!)[0],
+    );
+    expect(plan.observation.state).toBe('finalized');
+    t.f.config.acceptance.domain.entryPointVersion = '0.9';
+    await t.restart();
+    await expect(t.ports.execution.load(plan.operationId)).rejects.toThrow();
+    const retained = await t.ports.execution.readRetained(
+      t.f.context.principal,
+      plan.operationId,
+    );
+    expect(retained.observation.receipt?.status).toBe('0x1');
+    expect(((await t.status()) as { status: number }).status).toBe(200);
+    await expect(
+      t.ports.execution.readRetained(
+        { ...t.f.context.principal, subject: 'another-user' },
+        plan.operationId,
+      ),
+    ).rejects.toThrow();
+    await t.f.onboarding.store.transaction((state) => {
+      state.userOperationExecutions![plan.operationId].observation.state =
+        'pending';
+    });
+    await expect(
+      t.ports.execution.readRetained(t.f.context.principal, plan.operationId),
+    ).rejects.toThrow();
+    expect(t.s.sends).toBe(1);
+    expect(t.f.state.signs).toBe(1);
+  });
+  it('settles bounded historical pages without the four-per-minute ceiling', async () => {
+    const t = await setup();
+    await t.submit();
+    await t.ports.driver.runOnce();
+    t.s.included = true;
+    await t.ports.driver.runOnce();
+    const plan = await t.f.onboarding.store.transaction((state) => {
+      const batch = Object.values(state.userOperationBatches!)[0];
+      const plan = state.userOperationExecutions![batch.operationId!];
+      for (let i = 0; i < 100; i++) {
+        const id = 'historical-' + i.toString().padStart(3, '0');
+        state.userOperationBatches![id] = { ...batch, id, operationId: id };
+        state.userOperationExecutions![id] = { ...plan, operationId: id };
+      }
+      return plan;
+    });
+    t.s.finalized = true;
+    const refresh = vi
+      .spyOn(t.ports.execution, 'refreshSettlement')
+      .mockImplementation(async (operationId) => ({
+        ...plan,
+        operationId,
+        observation: { ...plan.observation, state: 'finalized' },
+      }));
+    expect(await t.ports.driver.settleOnce()).toBe(true);
+    expect(refresh).toHaveBeenCalledTimes(100);
+    expect(await t.ports.driver.settleOnce()).toBe(true);
+    expect(refresh).toHaveBeenCalledTimes(101);
+    expect(await t.ports.driver.settleOnce()).toBe(false);
+    expect(t.s.sends).toBe(1);
+    expect(t.f.state.signs).toBe(1);
+  });
+
   it('reports successful inclusion after a refresh slower than 250 ms, including after a five-second polling gap', async () => {
     const t = await setup();
     await t.submit();
@@ -535,6 +670,42 @@ describe('ERC-4337 wallet calls durable submission and independent receipt recov
     expect(plans[0].observation.actualGasCost).toBe('1000');
     expect(t.s.sends).toBe(1);
   });
+  it('retries the same signed operation after an explicit paymaster funding rejection', async () => {
+    const t = await setup();
+    t.s.paymasterFundingRejected = true;
+    await t.submit();
+    await t.ports.driver.runOnce();
+    const { batch, plan } = await t.f.onboarding.store.transaction((state) => {
+      const batch = Object.values(state.userOperationBatches!)[0];
+      return {
+        batch,
+        plan: state.userOperationExecutions![batch.operationId!],
+      };
+    });
+    expect(batch.stage).toBe('blocked');
+    expect(plan.dispatch).toBeUndefined();
+    expect(t.s.sends).toBe(1);
+    const budgetId = t.f.db.sponsorship.load(plan.operationId)!.gasBudgetId;
+    const budget = await t.f.db.budget(budgetId);
+
+    await t.restart();
+    t.s.paymasterFundingRejected = false;
+    t.f.state.consent = false;
+    await expect(
+      t.ports.execution.execute(batch.context, plan.operationId),
+    ).rejects.toThrow('wallet_authorization_denied');
+    expect(t.s.sends).toBe(1);
+    t.f.state.consent = true;
+    await t.ports.driver.runOnce();
+    expect(t.s.sends).toBe(2);
+    expect(t.s.operation).toEqual(plan.operation);
+    expect(t.f.state.posts).toBe(2);
+    expect(t.f.state.signs).toBe(1);
+    expect(await t.f.db.budget(budgetId)).toEqual(budget);
+    t.s.included = true;
+    expect(await t.status()).toMatchObject({ status: 200 });
+    expect(t.s.sends).toBe(2);
+  });
   it('uses UserOperationEvent failure even when the outer bundle succeeded', async () => {
     const t = await setup();
     await t.submit();
@@ -560,6 +731,99 @@ describe('ERC-4337 wallet calls durable submission and independent receipt recov
       expect(await t.status()).toMatchObject({ status: 200 });
     },
   );
+  it.each([
+    { advances: true, cached: false },
+    { advances: false, cached: false },
+    { advances: true, cached: true },
+    { advances: false, cached: true },
+  ])(
+    'confirms a hinted receipt above the sampled head (head advances $advances, cached proof $cached)',
+    async ({ advances, cached }) => {
+      vi.useFakeTimers({ toFake: ['Date', 'performance'] });
+      const t = await setup('10000000', false, true, undefined, undefined, {
+        aggregateReads: cached,
+      });
+      await t.submit();
+      await t.ports.driver.runOnce();
+      const plan = await t.f.onboarding.store.transaction(
+        (state) => Object.values(state.userOperationExecutions!)[0],
+      );
+      t.s.included = true;
+      const observer = new UserOperationReceiptObserver(
+        t.f.config.acceptance,
+        bundler.maxLogRange,
+        t.request,
+      );
+      if (cached) {
+        await expect(
+          observer.observe(plan, '10000000', txHash),
+        ).resolves.toMatchObject({ state: 'included' });
+        await vi.advanceTimersByTimeAsync(251);
+      }
+      let headReads = 0;
+      t.f.state.mutate = (method, result, params) => {
+        if (method !== 'eth_getBlockByNumber' || params[0] !== 'latest')
+          return result;
+        headReads++;
+        return advances && headReads > 1
+          ? result
+          : { number: '0x63', hash: '0x' + 'a'.repeat(64) };
+      };
+      const observed = observer.observe(plan, '10000000', txHash);
+      if (advances)
+        await expect(observed).resolves.toMatchObject({
+          state: 'included',
+          receipt: { blockHash, blockNumber: '0x64', transactionHash: txHash },
+        });
+      else
+        await expect(observed).rejects.toMatchObject({
+          code: 'wallet_attempt_unavailable',
+        });
+      expect(headReads).toBe(2);
+      expect(t.s.sends).toBe(1);
+    },
+  );
+  it('verifies the successor nonce against the head refreshed during inclusion', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'performance'] });
+    const t = await setup('10000000', false, true, undefined, undefined, {
+      aggregateReads: true,
+    });
+    await t.submit();
+    await t.ports.driver.runOnce();
+    const plan = await t.f.onboarding.store.transaction(
+      (state) => Object.values(state.userOperationExecutions!)[0],
+    );
+    await vi.advanceTimersByTimeAsync(251);
+    t.s.included = true;
+    t.f.state.nonce = 1;
+    let headReads = 0;
+    t.f.state.mutate = (method, result, params) => {
+      if (method === 'eth_getBlockByNumber' && params[0] === 'latest')
+        return ++headReads === 1
+          ? { number: '0x63', hash: '0x' + 'a'.repeat(64) }
+          : result;
+      if (method === 'eth_call' && params[1] === '0x63' && params.length === 3)
+        return '0x' + '0'.repeat(64);
+      return result;
+    };
+    const observer = new UserOperationReceiptObserver(
+      t.f.config.acceptance,
+      bundler.maxLogRange,
+      t.request,
+    );
+    await expect(
+      observer.observe(plan, '10000000', txHash),
+    ).resolves.toMatchObject({ state: 'included' });
+    const verifier = new Safe4337Verifier(t.f.config.acceptance, t.request);
+    await expect(
+      verifier.verify(plan.intent, t.f.wallet.address, '0x1'),
+    ).resolves.toBe('1');
+    await expect(
+      verifier.verify(plan.intent, t.f.wallet.address, '0x2'),
+    ).rejects.toMatchObject({ code: 'wallet_authorization_denied' });
+    expect(headReads).toBe(2);
+    expect(t.s.sends).toBe(1);
+  });
   it('demotes a reorged receipt and recovers without another submission', async () => {
     const t = await setup();
     await t.submit();
@@ -582,7 +846,9 @@ describe('ERC-4337 wallet calls durable submission and independent receipt recov
     expect(t.f.state.posts).toBe(2);
   });
   it('releases FIFO at canonical inclusion and blocks status access from a different subject', async () => {
-    const t = await setup();
+    const t = await setup('10000000', false, true, undefined, undefined, {
+      aggregateReads: true,
+    });
     await t.submit();
     await t.submit('second');
     await t.ports.driver.runOnce();
@@ -596,6 +862,8 @@ describe('ERC-4337 wallet calls durable submission and independent receipt recov
         ['batch'],
       ),
     ).rejects.toBeDefined();
+    vi.useFakeTimers({ toFake: ['Date', 'performance'] });
+    await vi.advanceTimersByTimeAsync(250);
     t.s.included = true;
     await t.ports.driver.runOnce();
     const first = await t.f.onboarding.store.transaction((s) =>
@@ -604,12 +872,90 @@ describe('ERC-4337 wallet calls durable submission and independent receipt recov
       ),
     );
     expect(first?.stage).toBe('included');
+    const executionTimings = [
+      first?.timings?.sponsorship_started_at,
+      first?.timings?.paymaster_signed_at,
+      first?.timings?.signing_started_at,
+      first?.timings?.signed_at,
+      first?.timings?.submission_started_at,
+      first?.timings?.accepted_at,
+      first?.timings?.included_at,
+    ];
+    const parsedTimings = executionTimings.map((value) =>
+      Date.parse(value ?? ''),
+    );
+    expect(parsedTimings.every(Number.isFinite)).toBe(true);
+    expect(parsedTimings).toEqual(
+      [...parsedTimings].sort((left, right) => left - right),
+    );
     expect(t.s.finalized).toBe(false);
     expect(await t.status()).toMatchObject({ status: 200 });
     // Removing the predecessor's canonical receipt prevents the next account nonce from dispatching.
     t.s.reorg = true;
     await t.ports.driver.runOnce();
     expect(t.s.sends).toBe(1);
+    const duringReorg = await t.f.onboarding.store.transaction((s) =>
+      Object.values(s.userOperationBatches!),
+    );
+    expect(
+      duringReorg.find((batch) => batch.metadata.id === 'batch')?.stage,
+    ).toBe('processing');
+    expect(
+      duringReorg.find((batch) => batch.metadata.id === 'second')?.stage,
+    ).toBe('queued');
+    expect(
+      duringReorg.find((batch) => batch.metadata.id === 'second')?.retryCount,
+    ).toBeUndefined();
+    await t.restart();
+    await t.ports.driver.runOnce();
+    expect(t.s.sends).toBe(1);
+    t.s.reorg = false;
+    t.nextHead(1);
+    await vi.advanceTimersByTimeAsync(250);
+    await t.ports.driver.runOnce();
+    await t.ports.driver.runOnce();
+    expect(t.s.sends).toBe(2);
+    expect(t.s.operation?.nonce).toBe('0x1');
+  });
+  it('tracks a dispatched successor without writing a duplicate predecessor observation', async () => {
+    const t = await setup('10000000', false, true, undefined, undefined, {
+      aggregateReads: true,
+    });
+    await t.submit();
+    await t.submit('second');
+    await t.ports.driver.runOnce(undefined, false);
+    vi.useFakeTimers({ toFake: ['Date', 'performance'] });
+    t.nextHead(1);
+    await vi.advanceTimersByTimeAsync(250);
+    t.s.included = true;
+    t.s.includedNonce = '0x0';
+    await t.ports.driver.runOnce(undefined, false);
+    await t.ports.driver.runOnce(undefined, false);
+    expect(t.s.sends).toBe(2);
+    t.s.included = false;
+    const observations = () =>
+      t.f.onboarding.store.transaction((state) =>
+        Object.values(state.userOperationExecutions!)
+          .sort((a, b) => Number(a.operation.nonce) - Number(b.operation.nonce))
+          .map(({ observation, observationRevision }) => ({
+            state: observation.state,
+            revision: observationRevision,
+          })),
+      );
+    const before = await observations();
+    await t.ports.driver.runOnce(undefined, false);
+    expect(await observations()).toEqual([
+      before[0],
+      { state: 'pending', revision: before[1].revision + 1 },
+    ]);
+    t.s.reorg = true;
+    await vi.advanceTimersByTimeAsync(250);
+    await t.ports.driver.runOnce(undefined, false);
+    expect(await observations()).toEqual([
+      { state: 'reorged', revision: before[0].revision + 1 },
+      { state: 'pending', revision: before[1].revision + 1 },
+    ]);
+    expect(t.s.sends).toBe(2);
   });
   it('accepts the exact operation inside handleAggregatedOps with no aggregator', async () => {
     const t = await setup();
@@ -782,6 +1128,22 @@ it('reuses an exact receipt proof while checking canonicality and isolating chan
   expect(methods).not.toContain('eth_getTransactionReceipt');
   expect(methods).not.toContain('eth_getTransactionByHash');
   expect(methods).toContain('eth_getBlockByNumber');
+  const afterRestart = new UserOperationReceiptObserver(
+    { ...t.f.config.acceptance, aggregateReads: true },
+    100,
+    async (input, init) => {
+      if (JSON.parse(String(init?.body)).method === 'eth_getCode')
+        throw new Error('Offline historical state pruned');
+      return request(input, init);
+    },
+  );
+  const retained = { ...plan, observation: first };
+  methods.length = 0;
+  expect((await afterRestart.observe(retained, '10000000')).receipt).toEqual(
+    first.receipt,
+  );
+  expect(methods).not.toContain('eth_getTransactionReceipt');
+  expect(methods).toContain('eth_getBlockByNumber');
   const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 121000);
   try {
     methods.length = 0;
@@ -799,6 +1161,211 @@ it('reuses an exact receipt proof while checking canonicality and isolating chan
   expect(
     (await observer.observe(plan, '10000000', txHash)).receipt,
   ).toBeUndefined();
+  methods.length = 0;
+  expect(
+    (await afterRestart.observe(retained, '10000000')).receipt,
+  ).toBeUndefined();
+  expect(methods).toContain('eth_getTransactionReceipt');
+  t.s.reorg = false;
+  await expect(afterRestart.observe(retained, '1')).rejects.toThrow();
+});
+
+it('reuses pending polling only within one head sample, retries indexing on the next sample and checks included canonicality immediately', async () => {
+  const t = await setup('10000000', false, true);
+  await t.submit();
+  await t.ports.driver.runOnce();
+  const plan = await t.f.onboarding.store.transaction(
+    (s) => Object.values(s.userOperationExecutions!)[0],
+  );
+  vi.useFakeTimers({ toFake: ['Date', 'performance'] });
+  const methods: Record<string, number> = {};
+  const request: typeof fetch = (input, init) => {
+    const method = JSON.parse(String(init?.body)).method;
+    methods[method] = (methods[method] ?? 0) + 1;
+    return t.request(input, init);
+  };
+  const observer = new UserOperationReceiptObserver(
+    { ...t.f.config.acceptance, aggregateReads: true },
+    100,
+    request,
+  );
+  const lookup = vi.fn(async () => undefined);
+  for (let i = 0; i < 20; i++)
+    expect(
+      await observer.observe(plan, '10000000', undefined, lookup),
+    ).toMatchObject({ state: 'pending' });
+  expect(lookup).toHaveBeenCalledTimes(1);
+  expect(methods.eth_getLogs).toBe(1);
+  t.s.included = true;
+  const pending = await observer.observe(plan, '10000000', undefined, lookup);
+  expect(pending.receipt).toBeUndefined();
+  expect(pending.expiry).toBeUndefined();
+  await vi.advanceTimersByTimeAsync(100);
+  const included = await observer.observe(plan, '10000000', undefined, lookup);
+  expect(included).toMatchObject({ state: 'included', actualGasCost: '1000' });
+  expect(lookup).toHaveBeenCalledTimes(2);
+  t.s.reorg = true;
+  expect(
+    (
+      await observer.observe(
+        { ...plan, observation: included },
+        '10000000',
+        undefined,
+        lookup,
+      )
+    ).state,
+  ).toBe('reorged');
+  expect(t.s.sends).toBe(1);
+});
+
+it('does not reuse an expired head sample while network identity is being rechecked', async () => {
+  const t = await setup('10000000', false, true);
+  await t.submit();
+  await t.ports.driver.runOnce();
+  const plan = await t.f.onboarding.store.transaction(
+    (s) => Object.values(s.userOperationExecutions!)[0],
+  );
+  vi.useFakeTimers({ toFake: ['Date', 'performance'] });
+  let hold = false,
+    release!: () => void,
+    entered!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const identity = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const request: typeof fetch = async (input, init) => {
+    const { method, params } = JSON.parse(String(init?.body));
+    if (hold && method === 'eth_getBlockByNumber' && params[0] === '0x0') {
+      entered();
+      await gate;
+    }
+    return t.request(input, init);
+  };
+  const observer = new UserOperationReceiptObserver(
+    { ...t.f.config.acceptance, aggregateReads: true },
+    100,
+    request,
+  );
+  const lookup = vi.fn(async () => undefined);
+  await observer.observe(plan, '10000000', undefined, lookup);
+  hold = true;
+  rpcCapacity(request, t.f.config.acceptance.rpcUrls[0]).invalidateGenesis();
+  const waiting = observer.observe(plan, '10000000', undefined, lookup);
+  try {
+    await identity;
+    t.s.included = true;
+    await vi.advanceTimersByTimeAsync(250);
+    release();
+    expect((await waiting).state).toBe('included');
+    expect(lookup).toHaveBeenCalledTimes(2);
+  } finally {
+    release();
+    await waiting.catch(() => undefined);
+  }
+});
+
+it('keeps pending polling independent across sources, changed budgets and observers', async () => {
+  const t = await setup();
+  await t.submit();
+  await t.ports.driver.runOnce();
+  const plan = await t.f.onboarding.store.transaction(
+    (s) => Object.values(s.userOperationExecutions!)[0],
+  );
+  vi.useFakeTimers({ toFake: ['Date', 'performance'] });
+  const lookup = vi.fn(async () => undefined);
+  const observer = new UserOperationReceiptObserver(
+    { ...t.f.config.acceptance, aggregateReads: true },
+    100,
+    t.request,
+  );
+  await observer.observe(plan, '10000000', undefined, lookup);
+  await observer.observe(plan, '10000000', undefined, lookup);
+  expect(lookup).toHaveBeenCalledTimes(2);
+  const single = {
+    ...t.f.config.acceptance,
+    rpcVerification: 'single' as const,
+    aggregateReads: true,
+  };
+  const a = new UserOperationReceiptObserver(single, 100, t.request);
+  const b = new UserOperationReceiptObserver(single, 100, t.request);
+  await a.observe(plan, '10000000', undefined, lookup);
+  await a.observe(plan, '10000000', undefined, lookup);
+  expect(lookup).toHaveBeenCalledTimes(4);
+  await a.observe(plan, '10000000', undefined, lookup);
+  expect(lookup).toHaveBeenCalledTimes(4);
+  await a.observe(plan, '9999999', undefined, lookup);
+  expect(lookup).toHaveBeenCalledTimes(5);
+  await b.observe(plan, '10000000', undefined, lookup);
+  expect(lookup).toHaveBeenCalledTimes(6);
+});
+
+it('bypasses a pending sample at signed expiry without releasing an obligation from unproven absence', async () => {
+  const t = await setup('10000000', false, true);
+  await t.submit();
+  await t.ports.driver.runOnce();
+  const plan = await t.f.onboarding.store.transaction(
+    (s) => Object.values(s.userOperationExecutions!)[0],
+  );
+  const until = Number(BigInt('0x' + plan.operation.signature.slice(14, 26)));
+  vi.useFakeTimers({ toFake: ['Date', 'performance'] });
+  vi.setSystemTime(until * 1000 - 1);
+  const observer = new UserOperationReceiptObserver(
+    { ...t.f.config.acceptance, aggregateReads: true },
+    100,
+    t.request,
+  );
+  const lookup = vi.fn(async () => undefined);
+  await observer.observe(plan, '10000000', undefined, lookup);
+  vi.setSystemTime(until * 1000 + 1);
+  const expired = await observer.observe(plan, '10000000', undefined, lookup);
+  expect(lookup).toHaveBeenCalledTimes(2);
+  expect(expired.expiry).toBeUndefined();
+  expect(expired.state).toBe('pending');
+  const source = await t.f.onboarding.store.transaction(
+    (s) => s.supportedActions![plan.operationId],
+  );
+  expect(source.nonceReleased).not.toBe(true);
+  expect(t.s.sends).toBe(1);
+});
+
+it('evicts pending samples under sustained distinct work instead of retaining operation history in memory', async () => {
+  const t = await setup('10000000', false, true);
+  await t.submit();
+  await t.ports.driver.runOnce();
+  const plan = await t.f.onboarding.store.transaction(
+    (s) => Object.values(s.userOperationExecutions!)[0],
+  );
+  vi.useFakeTimers({ toFake: ['Date', 'performance'] });
+  const observer = new UserOperationReceiptObserver(
+    { ...t.f.config.acceptance, aggregateReads: true },
+    100,
+    t.request,
+  );
+  const lookup = vi.fn(async () => undefined);
+  const first = { ...plan, userOperationHash: '0x' + canonicalHash(0) };
+  for (let start = 0; start < 1040; start += 40)
+    await Promise.all(
+      Array.from({ length: 40 }, (_, offset) =>
+        observer.observe(
+          { ...plan, userOperationHash: '0x' + canonicalHash(start + offset) },
+          '10000000',
+          undefined,
+          lookup,
+        ),
+      ),
+    );
+  expect(lookup).toHaveBeenCalledTimes(1040);
+  await observer.observe(
+    { ...plan, userOperationHash: '0x' + canonicalHash(1039) },
+    '10000000',
+    undefined,
+    lookup,
+  );
+  expect(lookup).toHaveBeenCalledTimes(1040);
+  await observer.observe(first, '10000000', undefined, lookup);
+  expect(lookup).toHaveBeenCalledTimes(1041);
 });
 
 it('retries a failed final preflight without recording a dispatch or sending twice', async () => {
@@ -924,7 +1491,10 @@ it.each([
         expect(ranges).toContainEqual([100n, 199n]);
         expect(ranges).toContainEqual([200n, 299n]);
         expect(ranges).toContainEqual([300n, 355n]);
+        ranges.length = 0;
         expect(await t.status()).toMatchObject({ status: 400 });
+        expect(ranges).toEqual([]);
+        expect(await t.ports.execution.load(plan.operationId)).toEqual(latest);
         const source = await t.f.onboarding.store.transaction(
           (state) => state.supportedActions![plan.operationId],
         );
@@ -960,6 +1530,170 @@ it.each([
   },
 );
 
+async function longOutage() {
+  const t = await setup();
+  t.s.lost = true;
+  await t.submit();
+  await t.ports.driver.runOnce();
+  const plan = await t.f.onboarding.store.transaction(
+    (state) => Object.values(state.userOperationExecutions!)[0],
+  );
+  const until = BigInt('0x' + plan.operation.signature.slice(14, 26));
+  vi.spyOn(Date, 'now').mockReturnValue(Number(until + 10n) * 1000);
+  let height = 10101n,
+    branch = blockHash;
+  const ranges: [bigint, bigint][] = [];
+  let logs: (start: bigint, origin: string) => unknown = () => [];
+  t.s.recoveryRequest = async (url, options) => {
+    const body = JSON.parse(String(options?.body));
+    const { method, params } = body;
+    let result: unknown;
+    if (method === 'eth_getBlockByNumber' && params[0] !== '0x0') {
+      const number = ['latest', 'safe'].includes(params[0])
+        ? height
+        : params[0] === 'finalized'
+          ? height - 1n
+          : BigInt(params[0]);
+      result = {
+        number: toQuantity(number),
+        hash: branch,
+        timestamp: toQuantity(until + 1n),
+      };
+    } else if (method === 'eth_getLogs') {
+      const start = BigInt(params[0].fromBlock),
+        end = BigInt(params[0].toBlock);
+      const origin = new URL(String(url)).origin;
+      if (origin === new URL(t.f.config.acceptance.rpcUrls[0]).origin)
+        ranges.push([start, end]);
+      result = logs(start, origin);
+    } else return t.f.request(url, options);
+    return Response.json({ jsonrpc: '2.0', id: body.id, result });
+  };
+  return {
+    t,
+    plan,
+    ranges,
+    recover: () => t.ports.execution.refreshSettlement(plan.operationId),
+    head: (value: bigint) => {
+      height = value;
+    },
+    reorg: () => {
+      branch = '0x' + 'f'.repeat(64);
+    },
+    logs: (read: typeof logs) => {
+      logs = read;
+    },
+    source: () =>
+      t.f.onboarding.store.transaction(
+        (state) => state.supportedActions![plan.operationId],
+      ),
+  };
+}
+
+it('resumes bounded expiry scans across restart beyond the former 32-page horizon while heads advance', async () => {
+  const f = await longOutage();
+  const first = await f.recover();
+  expect(first?.observation).toMatchObject({
+    state: 'pending',
+    expiryScan: { finalizedBlock: '10100', nextBlock: '3300' },
+  });
+  expect(f.ranges).toHaveLength(33);
+  expect((await f.source()).nonceReleased).not.toBe(true);
+  await f.t.restart();
+  f.head(20101n);
+  for (const next of ['6500', '9700']) {
+    f.ranges.length = 0;
+    expect((await f.recover())?.observation.expiryScan).toMatchObject({
+      finalizedBlock: '10100',
+      nextBlock: next,
+    });
+    expect(f.ranges).toHaveLength(33);
+    expect(f.ranges.some(([start]) => start === 100n)).toBe(false);
+    expect((await f.source()).nonceReleased).not.toBe(true);
+  }
+  const complete = await f.recover();
+  expect(complete?.observation).toMatchObject({
+    state: 'expired',
+    expiry: { finalizedBlock: '10100' },
+    scanNextBlock: '10101',
+  });
+  expect(complete?.observation.expiryScan).toBeUndefined();
+  expect((await f.source()).nonceReleased).toBe(true);
+  expect(complete?.dispatch).toEqual(f.plan.dispatch);
+  expect(f.t.s.sends).toBe(1);
+  expect(f.t.f.state.signs).toBe(1);
+});
+
+it.each(['reorg', 'sources'] as const)(
+  'restarts historical absence evidence after %s changes without releasing a nonce',
+  async (change) => {
+    const f = await longOutage();
+    const before = (await f.recover())!.observation.expiryScan!;
+    if (change === 'reorg') f.reorg();
+    else {
+      f.t.f.config.acceptance.rpcUrls = ['https://replacement.example.test'];
+      f.t.f.config.acceptance.rpcVerification = 'single';
+      await f.t.restart();
+    }
+    f.ranges.length = 0;
+    const after = (await f.recover())!.observation.expiryScan!;
+    expect(after.nextBlock).toBe('3300');
+    expect(f.ranges).toContainEqual([100n, 199n]);
+    expect(
+      change === 'reorg' ? after.blockHash : after.verificationHash,
+    ).not.toBe(change === 'reorg' ? before.blockHash : before.verificationHash);
+    expect((await f.source()).nonceReleased).not.toBe(true);
+    expect(f.t.s.sends).toBe(1);
+  },
+);
+
+it.each(['event', 'outage'] as const)(
+  'retains exposure when a later absence page contains an %s',
+  async (failure) => {
+    const f = await longOutage();
+    const before = await f.recover();
+    f.logs((start, origin) => {
+      if (start < 3400n || origin !== 'https://secondary.example.test')
+        return [];
+      if (failure === 'outage') throw Error('Offline recovery outage');
+      return [{ transactionHash: txHash }];
+    });
+    if (failure === 'outage') {
+      await expect(f.recover()).rejects.toBeDefined();
+      expect(
+        (await f.t.ports.execution.load(f.plan.operationId))?.observation,
+      ).toEqual(before!.observation);
+    } else {
+      const after = await f.recover();
+      expect(after?.observation).toMatchObject({
+        state: 'pending',
+        scanNextBlock: '3400',
+      });
+      expect(after?.observation.expiryScan).toBeUndefined();
+    }
+    expect((await f.source()).nonceReleased).not.toBe(true);
+    expect(f.t.s.sends).toBe(1);
+    expect(f.t.f.state.signs).toBe(1);
+  },
+);
+
+it('does not persist resumed absence progress if its canonical anchor changes mid-pass', async () => {
+  const f = await longOutage();
+  const before = await f.recover();
+  f.logs((start) => {
+    if (start >= 3400n) f.reorg();
+    return [];
+  });
+  await expect(f.recover()).rejects.toBeDefined();
+  expect(
+    (await f.t.ports.execution.load(f.plan.operationId))?.observation,
+  ).toEqual(before!.observation);
+  expect((await f.source()).nonceReleased).not.toBe(true);
+  f.logs(() => []);
+  expect((await f.recover())?.observation.expiryScan?.nextBlock).toBe('3300');
+  expect(f.t.s.sends).toBe(1);
+});
+
 it('retries a known fee-ceiling wait before account reads and retains only a stable failure code', async () => {
   const fees = vi
     .fn<() => Promise<{ maxFeePerGas: string; maxPriorityFeePerGas: string }>>()
@@ -982,6 +1716,7 @@ it('retries a known fee-ceiling wait before account reads and retains only a sta
   expect(batches[0]).toMatchObject({
     stage: 'blocked',
     retryCount: 2,
+    firstFailure: { code: 'network_fee_limit' },
     lastFailure: { code: 'network_fee_limit' },
   });
   expect(t.s.sends + t.f.state.posts + t.f.state.signs).toBe(0);
@@ -1109,6 +1844,188 @@ it('pages batch reports across retained history without returning another caller
   await t.ports.driver.runOnce();
   expect(t.s.sends).toBe(1);
   expect(t.f.state.signs).toBe(1);
+});
+
+it('admits, executes and recovers against completed history using bounded candidate reads', async () => {
+  const t = await setup();
+  await t.submit('retained-batch');
+  await t.f.onboarding.store.transaction((state) => {
+    const template = structuredClone(
+      Object.values(state.userOperationBatches!)[0],
+    );
+    state.userOperationBatches![template.id].stage = 'complete';
+    for (let i = 1; i <= 400; i++) {
+      const id = randomUUID();
+      state.userOperationBatches![id] = {
+        ...structuredClone(template),
+        id,
+        sequence: i,
+        stage: 'complete',
+        metadata: { ...template.metadata, id: 'retained-' + i },
+      };
+      state.userOperationExecutions ??= {};
+      state.userOperationExecutions[id] = {
+        operationId: id,
+        observation: { state: 'finalized' },
+      } as never;
+    }
+  });
+  let batchRows = 0;
+  const all = StorageConnection.prototype.all;
+  vi.spyOn(StorageConnection.prototype, 'all').mockImplementation(function (
+    this: StorageConnection,
+    sql,
+    ...args
+  ) {
+    const rows = all.call(this, sql, ...args);
+    if (args.includes('userOperationBatches')) batchRows += rows.length;
+    if (
+      args.includes('userOperationExecutions') &&
+      sql.includes('SELECT id FROM onboarding_records')
+    )
+      throw Error('Execution history must not be enumerated');
+    return rows;
+  });
+  await expect(t.submit('retained-batch')).rejects.toMatchObject({
+    code: 5720,
+  });
+  await t.submit('next-batch');
+  expect(batchRows).toBeLessThan(50);
+  await t.ports.driver.runOnce();
+  expect(t.s.sends).toBe(1);
+  expect(t.f.state.signs).toBe(1);
+  await t.restart();
+  await t.ports.driver.runOnce();
+  expect(t.s.sends).toBe(1);
+});
+
+it('retains deep unsigned queues beyond the former wait limit and starts signing validity only at admission', async () => {
+  const t = await setup(undefined, false, false, undefined, undefined, {
+    durable: true,
+  });
+  for (let i = 0; i < 150; i++) await t.submit('queued-' + i);
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(Date.now() + 125000);
+  await t.ports.driver.runOnce();
+  expect(t.s.sends).toBe(1);
+  expect(t.f.state.signs).toBe(1);
+  const batches = await t.f.onboarding.store.transaction((state) =>
+    Object.values(state.userOperationBatches!),
+  );
+  expect(batches).toHaveLength(150);
+  const admitted = batches.find((entry) => entry.operationId)!;
+  expect(admitted.unsignedQueue).toBe(true);
+  expect(Date.parse(admitted.signingExpiresAt!)).toBeGreaterThan(Date.now());
+  expect(
+    Date.parse(admitted.signingExpiresAt!) - Date.now(),
+  ).toBeLessThanOrEqual(120000);
+  expect(Date.parse(admitted.expiresAt)).toBeGreaterThan(
+    Date.parse(admitted.signingExpiresAt!),
+  );
+  await t.f.onboarding.store.transaction((state) => {
+    delete state.userOperationBatches![admitted.id].operationId;
+    delete state.userOperationBatches![admitted.id].signingExpiresAt;
+    state.userOperationBatches![admitted.id].stage = 'queued';
+  });
+  await t.restart();
+  await t.ports.driver.runOnce();
+  expect(t.s.sends).toBe(1);
+  expect(t.f.state.signs).toBe(1);
+  const recovered = await t.f.onboarding.store.transaction(
+    (state) => state.userOperationBatches![admitted.id],
+  );
+  expect(recovered.operationId).toBe(admitted.operationId);
+  expect(recovered.signingExpiresAt).toBe(admitted.signingExpiresAt);
+});
+it('preserves explicit queue deadlines and expires unsigned work without signing', async () => {
+  const t = await setup();
+  await t.submit();
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(Date.now() + 61000);
+  await t.ports.driver.runOnce();
+  expect(t.s.sends + t.f.state.signs).toBe(0);
+  expect(await t.status()).toMatchObject({ status: 400 });
+});
+it('keeps a saturated worker job durable without inventing a financial failure or dispatch', async () => {
+  let available = false;
+  const t = await setup(undefined, false, false, undefined, undefined, {
+    durable: true,
+    preparation: async (work) => {
+      if (!available) return false;
+      await work();
+      return true;
+    },
+  });
+  await t.submit();
+  await t.ports.driver.runOnce();
+  const before = await t.f.onboarding.store.transaction(
+    (state) => Object.values(state.userOperationBatches!)[0],
+  );
+  expect(before.stage).toBe('queued');
+  expect(before.lastFailure).toBeUndefined();
+  expect(t.s.sends + t.f.state.signs).toBe(0);
+  available = true;
+  await t.ports.driver.runOnce();
+  expect(t.s.sends).toBe(1);
+  expect(t.f.state.signs).toBe(1);
+});
+it('recovers and lists the prior standard queue binding without extending its retained deadline', async () => {
+  const t = await setup(undefined, false, false, undefined, undefined, {
+    durable: true,
+  });
+  await t.submit('legacy');
+  const driver = t.ports.driver;
+  const binding = [
+    t.ports.execution.configurationHash,
+    t.ports.execution.signing.executionBinding().configurationHash,
+  ];
+  const expiry = new Date(Date.now() + 60000).toISOString();
+  await t.f.onboarding.store.transaction((state) => {
+    const entry = Object.values(state.userOperationBatches!)[0];
+    entry.configurationHash = canonicalHash([
+      {
+        gas: driver['config'].gas,
+        maxDepthPerSafe: 10,
+        maxWaitSeconds: 120,
+        pollIntervalSeconds: 1,
+        maxConcurrentAccounts: 10,
+        maxDepthTotal: 100,
+      },
+      ...binding,
+    ]);
+    delete entry.unsignedQueue;
+    entry.expiresAt = expiry;
+  });
+  await t.restart();
+  expect(
+    (await t.ports.driver.list(t.f.context.principal)).batches,
+  ).toHaveLength(1);
+  await t.ports.driver.runOnce();
+  expect(t.s.sends).toBe(1);
+  const entry = await t.f.onboarding.store.transaction(
+    (state) => Object.values(state.userOperationBatches!)[0],
+  );
+  expect(entry.expiresAt).toBe(expiry);
+  expect(entry.signingExpiresAt).toBeUndefined();
+});
+
+it('rechecks revoked delegation after an unsigned queue wait without signing or dispatching', async () => {
+  const t = await setup(undefined, false, false, undefined, undefined, {
+    durable: true,
+  });
+  await t.submit();
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(Date.now() + 125000);
+  await t.f.onboarding.store.transaction((state) => {
+    state.grants[t.f.grant.grant_id!].state = 'revoked';
+  });
+  await t.ports.driver.runOnce();
+  expect(t.s.sends + t.f.state.signs).toBe(0);
+  const entry = await t.f.onboarding.store.transaction(
+    (state) => Object.values(state.userOperationBatches!)[0],
+  );
+  expect(entry.stage).toBe('failed');
+  expect(entry.operationId).toBeUndefined();
 });
 
 it('paces automatic failed preparation across restarts and resumes the same batch once without another request', async () => {

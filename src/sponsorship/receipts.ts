@@ -18,6 +18,7 @@ import {
 } from '../execution/approved-calls.js';
 import { WalletProviderError } from '../domain/signing.js';
 import { canonicalHash } from '../domain/canonical.js';
+import { providerNetwork } from '../networks.js';
 import { operationQuantity } from './user-operation.js';
 import { packedUserOperation } from './bundler.js';
 import { Safe4337Verifier, type Safe4337Acceptance } from './verifier.js';
@@ -60,7 +61,23 @@ type VerifiedReceipt = {
   actualGasCost: string;
   actualGasUsed: string;
   receipt: NonNullable<UserOperationObservation['receipt']>;
+  receiptEvidence?: string;
 };
+function receiptEvidence(
+  key: string,
+  value: Pick<
+    UserOperationObservation,
+    'receipt' | 'actualGasCost' | 'actualGasUsed'
+  >,
+) {
+  return canonicalHash([
+    'wallet-receipt-v1',
+    key,
+    value.receipt,
+    value.actualGasCost,
+    value.actualGasUsed,
+  ]);
+}
 const verifiedReceipts = new WeakMap<
   typeof fetch,
   Map<string, { value: VerifiedReceipt }>
@@ -72,6 +89,18 @@ export class UserOperationReceiptObserver {
   private readonly acceptance: Safe4337Acceptance;
   private readonly proofs: Map<string, { value: VerifiedReceipt }>;
   private readonly reads: RpcReadScheduler;
+  private readonly progressSamples = new Map<
+    string,
+    { reader: RpcReader; version: number; observationHash: string }
+  >();
+  private readonly pendingSamples = new Map<
+    string,
+    {
+      scope: object;
+      version: number;
+      observation: UserOperationObservation;
+    }
+  >();
   constructor(
     acceptance: Safe4337Acceptance,
     private readonly maxLogRange: number,
@@ -87,6 +116,12 @@ export class UserOperationReceiptObserver {
       [...acceptance.rpcUrls, ...(acceptance.observationRpcUrls ?? [])],
       request,
     );
+    const chainId = acceptance.domain.chainId;
+    const latestHeadMaxAge =
+      chainId === providerNetwork('base').hex ||
+      chainId === providerNetwork('base-sepolia').hex
+        ? 100
+        : 250;
     this.readers = acceptance.rpcUrls.map(
       (url) =>
         new RpcReader(
@@ -97,6 +132,7 @@ export class UserOperationReceiptObserver {
           acceptance.rpcVerification === 'single'
             ? 'endpoint-failover'
             : 'bounded',
+          latestHeadMaxAge,
         ),
     );
     if (acceptance.rpcVerification === 'single')
@@ -109,32 +145,73 @@ export class UserOperationReceiptObserver {
       );
       if (hash(genesis.hash) !== this.acceptance.genesisHash) unavailable();
     };
-    const [chain, blocks] = await Promise.all([
+    const [chain, latestBlock, confidence] = await Promise.all([
       this.acceptance.aggregateReads
         ? reader.feed('eth_chainId', [])
         : reader.call('eth_chainId', []),
-      Promise.all(
-        (includeFinality ? ['latest', 'safe', 'finalized'] : ['latest']).map(
-          async (tag) =>
-            object(
-              await (this.acceptance.aggregateReads
-                ? reader.feed('eth_getBlockByNumber', [tag, false])
-                : reader.call('eth_getBlockByNumber', [tag, false])),
-            ),
-        ),
-      ),
+      this.acceptance.aggregateReads
+        ? reader.feedSample('eth_getBlockByNumber', ['latest', false])
+        : reader
+            .call('eth_getBlockByNumber', ['latest', false])
+            .then((value) => ({ value, version: undefined })),
+      includeFinality
+        ? Promise.all(
+            ['safe', 'finalized'].map(async (tag) => {
+              try {
+                const block = object(
+                  await (this.acceptance.aggregateReads
+                    ? reader.feed('eth_getBlockByNumber', [tag, false])
+                    : reader.call('eth_getBlockByNumber', [tag, false])),
+                );
+                hash(block.hash);
+                return quantity(block.number);
+              } catch {
+                return 0n;
+              }
+            }),
+          )
+        : Promise.resolve([0n, 0n]),
       this.acceptance.rpcVerification === 'single'
         ? reader.verifyGenesis(this.acceptance.genesisHash, verifyGenesis)
         : verifyGenesis(),
     ]);
     if (chain !== this.acceptance.domain.chainId) unavailable();
-    const [latest, safe = 0n, finalized = 0n] = blocks.map((block) => {
-      hash(block.hash);
-      return quantity(block.number);
-    });
-    if (finalized > safe || safe > latest) unavailable();
-    return { latest, safe, finalized };
+    const block = object(latestBlock.value);
+    hash(block.hash);
+    const latest = quantity(block.number);
+    let [safe, finalized] = confidence;
+    // Confidence tags are optional. Contradictory confidence never changes independently verified inclusion.
+    if (
+      safe > latest ||
+      finalized > latest ||
+      (safe > 0n && finalized > safe)
+    ) {
+      safe = 0n;
+      finalized = 0n;
+    } else if (safe === 0n && finalized > 0n) safe = finalized;
+    return { latest, safe, finalized, sampleVersion: latestBlock.version };
   }
+  /** Advisory only; actual settlement still verifies the exact canonical operation and receipt. */
+  async finalityHint(): Promise<bigint> {
+    if (this.pool)
+      return this.pool.run(
+        async (endpoint) =>
+          (
+            await this.heads(
+              this.readers[this.acceptance.rpcUrls.indexOf(endpoint)],
+            )
+          ).finalized,
+        ['genesis'],
+      );
+    const heads = await Promise.all(
+      this.readers.map((reader) => this.heads(reader)),
+    );
+    return heads.reduce(
+      (minimum, head) => (head.finalized < minimum ? head.finalized : minimum),
+      heads[0].finalized,
+    );
+  }
+
   async anchor(): Promise<string> {
     if (this.pool)
       return this.pool.run(
@@ -182,12 +259,30 @@ export class UserOperationReceiptObserver {
       await this.pin(reader, pin.implementation, tag);
     }
   }
+  private async confirmReceiptHeight(
+    reader: RpcReader,
+    height: bigint,
+    head: { latest: bigint; sampleVersion?: number },
+  ) {
+    if (height <= head.latest) return;
+    // A block can arrive while fetching the receipt. Confirm its height on the
+    // same endpoint and refresh the sample shared with the nonce verifier.
+    const latest = object(await reader.refreshLatestHead(head.sampleVersion));
+    hash(latest.hash);
+    if (quantity(latest.number) < height) unavailable();
+  }
   private async receipt(
     reader: RpcReader,
     plan: UserOperationExecution,
     txHash: string,
-    head: { latest: bigint; safe: bigint; finalized: bigint },
+    head: {
+      latest: bigint;
+      safe: bigint;
+      finalized: bigint;
+      sampleVersion?: number;
+    },
     maximumCostWei: string,
+    reuseRetained: boolean,
   ) {
     const proofKey = canonicalHash([
       this.acceptance.profile,
@@ -204,25 +299,44 @@ export class UserOperationReceiptObserver {
       maximumCostWei,
       txHash,
     ]);
-    const cached =
+    const reusable =
       this.acceptance.aggregateReads &&
-      this.acceptance.rpcVerification === 'single' &&
-      this.proofs.get(proofKey);
+      this.acceptance.rpcVerification === 'single';
+    const prior = plan.observation;
+    let cached = reusable ? this.proofs.get(proofKey)?.value : undefined;
+    if (
+      reusable &&
+      reuseRetained &&
+      !cached &&
+      (prior.state === 'included' ||
+        prior.state === 'safe' ||
+        prior.state === 'finalized') &&
+      prior.receipt?.transactionHash === txHash &&
+      typeof prior.actualGasCost === 'string' &&
+      typeof prior.actualGasUsed === 'string' &&
+      prior.receiptEvidence &&
+      prior.receiptEvidence === receiptEvidence(proofKey, prior)
+    ) {
+      cached = {
+        state: prior.state,
+        receipt: prior.receipt,
+        actualGasCost: prior.actualGasCost,
+        actualGasUsed: prior.actualGasUsed,
+        receiptEvidence: prior.receiptEvidence,
+      };
+    }
     // Receipt contents are immutable; every reuse still verifies the canonical block hash.
     if (cached) {
-      const block = object(
-        await this.reads.block(cached.value.receipt.blockNumber),
-      );
-      if (hash(block.hash) !== cached.value.receipt.blockHash) {
+      const height = quantity(cached.receipt.blockNumber);
+      const block = object(await this.reads.block(cached.receipt.blockNumber));
+      if (hash(block.hash) !== cached.receipt.blockHash) {
         this.proofs.delete(proofKey);
         return 'reorged' as const;
       }
-      if (quantity(block.number) !== quantity(cached.value.receipt.blockNumber))
-        unavailable();
-      const height = quantity(block.number);
-      if (height > head.latest) unavailable();
+      if (quantity(block.number) !== height) unavailable();
+      await this.confirmReceiptHeight(reader, height, head);
       return {
-        ...structuredClone(cached.value),
+        ...structuredClone(cached),
         state:
           head.finalized >= height
             ? ('finalized' as const)
@@ -247,7 +361,6 @@ export class UserOperationReceiptObserver {
       hash(tx.hash) !== txHash ||
       hash(tx.blockHash) !== blockHash ||
       quantity(tx.blockNumber) !== height ||
-      height > head.latest ||
       address(receipt.to) !== entry ||
       address(tx.to) !== entry ||
       address(receipt.from) !== address(tx.from) ||
@@ -256,6 +369,7 @@ export class UserOperationReceiptObserver {
       quantity(receipt.status) !== 1n
     )
       unavailable();
+    await this.confirmReceiptHeight(reader, height, head);
     const block = await reader.call('eth_getBlockByNumber', [tag, false]);
     if (block === null || hash(object(block).hash) !== blockHash)
       return 'reorged' as const;
@@ -410,7 +524,7 @@ export class UserOperationReceiptObserver {
       await reader.call('eth_getBlockByNumber', [tag, false]),
     );
     if (hash(after.hash) !== blockHash) return 'reorged' as const;
-    const verified = {
+    const verified: VerifiedReceipt = {
       state:
         head.finalized >= height
           ? ('finalized' as const)
@@ -428,10 +542,8 @@ export class UserOperationReceiptObserver {
         transactionHash: txHash,
       },
     };
-    if (
-      this.acceptance.aggregateReads &&
-      this.acceptance.rpcVerification === 'single'
-    ) {
+    if (reusable) {
+      verified.receiptEvidence = receiptEvidence(proofKey, verified);
       if (this.proofs.size >= 1024)
         this.proofs.delete(this.proofs.keys().next().value!);
       this.proofs.set(proofKey, {
@@ -440,66 +552,129 @@ export class UserOperationReceiptObserver {
     }
     return verified;
   }
+  /** Only for tracking a successor that already has a durable dispatch. */
+  hasCurrentProgressSample(plan: UserOperationExecution): boolean {
+    const sample = this.progressSamples.get(plan.planHash);
+    return (
+      !!sample &&
+      sample.reader.isLatestHeadSample(sample.version) &&
+      sample.observationHash === canonicalHash(plan.observation)
+    );
+  }
+  /** Verify operation evidence; an optional lazy bundler lookup supplies only a transaction hint. */
   async observe(
     plan: UserOperationExecution,
     maximumCostWei: string,
     hint?: string,
+    lookupHint?: () => Promise<string | undefined>,
   ): Promise<UserOperationObservation> {
+    this.progressSamples.delete(plan.planHash);
     if (this.pool)
       return this.pool.run(
         (endpoint) =>
-          this.observeAt(plan, maximumCostWei, hint, [
-            this.readers[this.acceptance.rpcUrls.indexOf(endpoint)],
-          ]),
+          this.observeAt(
+            plan,
+            maximumCostWei,
+            hint,
+            [this.readers[this.acceptance.rpcUrls.indexOf(endpoint)]],
+            true,
+            lookupHint,
+          ),
         ['genesis'],
       );
-    return this.observeAt(plan, maximumCostWei, hint, this.readers);
+    return this.observeAt(
+      plan,
+      maximumCostWei,
+      hint,
+      this.readers,
+      true,
+      lookupHint,
+    );
   }
-  /** Exhaust the signed validity window at a stable finalized block; retain all reservations. */
+  /** Scan bounded pages at a fixed finalized anchor; progress alone releases no reservation. */
   private async expiryProof(
     plan: UserOperationExecution,
     validUntil: bigint,
     finalized: bigint,
     readers: RpcReader[],
+    pending: UserOperationObservation,
   ): Promise<UserOperationObservation | undefined> {
-    const tag = toQuantity(finalized);
-    const anchors = await Promise.all(
-      readers.map(async (reader) => {
-        const block = object(
-          await reader.call('eth_getBlockByNumber', [tag, false]),
-        );
-        if (quantity(block.number) !== finalized) unavailable();
-        return { hash: hash(block.hash), timestamp: quantity(block.timestamp) };
-      }),
-    );
-    if (
-      anchors.some(
-        (block) =>
-          block.hash !== anchors[0].hash ||
-          block.timestamp !== anchors[0].timestamp,
-      )
-    )
-      unavailable();
-    if (anchors[0].timestamp <= validUntil) return;
     const from = BigInt(plan.scanFromBlock);
+    if (finalized < from) return;
+    const verificationHash = canonicalHash([
+      'finalized-absence-scan-v1',
+      this.acceptance,
+      plan.userOperationHash,
+      plan.scanFromBlock,
+      validUntil.toString(),
+    ]);
+    const anchor = async (height: bigint) => {
+      const blocks = await Promise.all(
+        readers.map(async (reader) => {
+          const block = object(
+            await reader.call('eth_getBlockByNumber', [
+              toQuantity(height),
+              false,
+            ]),
+          );
+          if (quantity(block.number) !== height) unavailable();
+          return {
+            hash: hash(block.hash),
+            timestamp: quantity(block.timestamp),
+          };
+        }),
+      );
+      if (
+        blocks.some(
+          (block) =>
+            block.hash !== blocks[0].hash ||
+            block.timestamp !== blocks[0].timestamp,
+        )
+      )
+        unavailable();
+      return blocks[0];
+    };
+    let target = finalized,
+      next = from,
+      before;
+    const retained = plan.observation.expiryScan;
     if (
-      finalized < from ||
-      finalized - from + 1n > 32n * BigInt(this.maxLogRange)
-    )
-      return;
-    for (
-      let start = from;
-      start <= finalized;
-      start += BigInt(this.maxLogRange)
+      retained &&
+      retained.verificationHash === verificationHash &&
+      [
+        retained.finalizedBlock,
+        retained.nextBlock,
+        retained.blockTimestamp,
+      ].every((value) => /^(0|[1-9][0-9]*)$/.test(value)) &&
+      BigInt(retained.finalizedBlock) >= from &&
+      BigInt(retained.finalizedBlock) <= finalized &&
+      BigInt(retained.nextBlock) >= from &&
+      BigInt(retained.nextBlock) <= BigInt(retained.finalizedBlock) + 1n &&
+      BigInt(retained.blockTimestamp) > validUntil
     ) {
-      const end = start + BigInt(this.maxLogRange) - 1n;
+      const current = await anchor(BigInt(retained.finalizedBlock));
+      if (
+        current.hash === retained.blockHash &&
+        current.timestamp === BigInt(retained.blockTimestamp)
+      ) {
+        target = BigInt(retained.finalizedBlock);
+        next = BigInt(retained.nextBlock);
+        before = current;
+      }
+    }
+    before ??= await anchor(target);
+    if (before.timestamp <= validUntil) return;
+    let pages = 0;
+    for (; next <= target && pages < 32; pages++) {
+      const end = next + BigInt(this.maxLogRange) - 1n;
+      const to = end < target ? end : target;
       const results = await Promise.all(
         readers.map((reader) =>
           reader.call('eth_getLogs', [
             {
               address: this.acceptance.entryPoint.address,
-              fromBlock: toQuantity(start),
-              toBlock: toQuantity(end < finalized ? end : finalized),
+              fromBlock: toQuantity(next),
+              toBlock: toQuantity(to),
               topics: [
                 entryPointV07Interface.getEvent('UserOperationEvent')!
                   .topicHash,
@@ -511,31 +686,38 @@ export class UserOperationReceiptObserver {
       );
       if (results.some((logs) => !Array.isArray(logs))) unavailable();
       // Any result must be reconciled as execution; it cannot be classified as absent.
-      if (results.some((logs) => (logs as unknown[]).length !== 0)) return;
+      if (results.some((logs) => (logs as unknown[]).length !== 0))
+        return {
+          ...pending,
+          expiryScan: undefined,
+          scanNextBlock: next.toString(),
+        };
+      next = to + 1n;
     }
-    const after = await Promise.all(
-      readers.map(async (reader) =>
-        object(await reader.call('eth_getBlockByNumber', [tag, false])),
-      ),
-    );
-    if (
-      after.some(
-        (block) =>
-          hash(block.hash) !== anchors[0].hash ||
-          quantity(block.number) !== finalized,
-      )
-    )
+    const after = await anchor(target);
+    if (after.hash !== before.hash || after.timestamp !== before.timestamp)
       unavailable();
+    if (next <= target)
+      return {
+        ...pending,
+        expiryScan: {
+          verificationHash,
+          finalizedBlock: target.toString(),
+          blockHash: before.hash,
+          blockTimestamp: before.timestamp.toString(),
+          nextBlock: next.toString(),
+        },
+      };
     return {
       state: 'expired',
       expiry: {
         validUntil: validUntil.toString(),
-        finalizedBlock: finalized.toString(),
-        blockHash: anchors[0].hash,
-        blockTimestamp: anchors[0].timestamp.toString(),
+        finalizedBlock: target.toString(),
+        blockHash: before.hash,
+        blockTimestamp: before.timestamp.toString(),
       },
       observedAt: new Date().toISOString(),
-      scanNextBlock: (finalized + 1n).toString(),
+      scanNextBlock: (target + 1n).toString(),
     };
   }
 
@@ -545,6 +727,7 @@ export class UserOperationReceiptObserver {
     hint: string | undefined,
     readers: RpcReader[],
     knownFirst = true,
+    lookupHint?: () => Promise<string | undefined>,
   ): Promise<UserOperationObservation> {
     plan = structuredClone(plan);
     // SafeOp signatures bind uint48 validAfter and validUntil before the owner signature.
@@ -562,6 +745,36 @@ export class UserOperationReceiptObserver {
         ),
       ),
       from = BigInt(plan.observation.scanNextBlock);
+    const sampleKey =
+      this.acceptance.aggregateReads &&
+      this.acceptance.rpcVerification === 'single' &&
+      knownFirst &&
+      lookupHint &&
+      !hint &&
+      !expired &&
+      plan.observation.state === 'pending' &&
+      !plan.observation.receipt &&
+      !plan.observation.expiryScan &&
+      heads[0].sampleVersion !== undefined
+        ? canonicalHash([
+            this.readers.indexOf(readers[0]),
+            plan.planHash,
+            plan.userOperationHash,
+            maximumCostWei,
+            plan.scanFromBlock,
+            plan.observation.scanNextBlock,
+          ])
+        : undefined;
+    if (sampleKey) {
+      const cached = this.pendingSamples.get(sampleKey);
+      if (
+        cached?.scope === readers[0].readScope &&
+        cached.version === heads[0].sampleVersion &&
+        readers[0].isLatestHeadSample(cached.version)
+      )
+        return structuredClone(cached.observation);
+    }
+    hint ??= await lookupHint?.();
     const latest = heads.reduce(
         (min, h) => (min < h.latest ? min : h.latest),
         heads[0].latest,
@@ -612,11 +825,21 @@ export class UserOperationReceiptObserver {
       state: 'pending',
       observedAt: new Date().toISOString(),
       scanNextBlock: (next > from ? next : from).toString(),
+      ...(plan.observation.expiryScan
+        ? { expiryScan: plan.observation.expiryScan }
+        : {}),
     };
     for (const candidate of candidates) {
       const results = await Promise.all(
         readers.map((r, i) =>
-          this.receipt(r, plan, candidate, heads[i], maximumCostWei),
+          this.receipt(
+            r,
+            plan,
+            candidate,
+            heads[i],
+            maximumCostWei,
+            knownFirst,
+          ),
         ),
       );
       if (known && results.some((r) => r === 'reorged' || r === null))
@@ -646,7 +869,7 @@ export class UserOperationReceiptObserver {
         )
       )
         unavailable();
-      return {
+      const observation: UserOperationObservation = {
         ...values[0],
         state: values.every((v) => v.state === 'finalized')
           ? 'finalized'
@@ -656,6 +879,24 @@ export class UserOperationReceiptObserver {
         observedAt: new Date().toISOString(),
         scanNextBlock: pending.scanNextBlock,
       };
+      const version = heads[0].sampleVersion;
+      if (
+        this.acceptance.rpcVerification === 'single' &&
+        version !== undefined &&
+        quantity(values[0].receipt.blockNumber) <= heads[0].latest &&
+        readers[0].isLatestHeadSample(version)
+      ) {
+        if (this.progressSamples.size >= 1024)
+          this.progressSamples.delete(
+            this.progressSamples.keys().next().value!,
+          );
+        this.progressSamples.set(plan.planHash, {
+          reader: readers[0],
+          version,
+          observationHash: canonicalHash(observation),
+        });
+      }
+      return observation;
     }
     if (expired && finalized > 0n && !plan.observation.receipt) {
       const proof = await this.expiryProof(
@@ -663,8 +904,24 @@ export class UserOperationReceiptObserver {
         validUntil,
         finalized,
         readers,
+        pending,
       );
       if (proof) return proof;
+    }
+    // Reuse pending polling only within this exact head sample. Fresh samples retry indexing;
+    // receipts, reorgs and expiry proofs always retain their independent evidence checks.
+    if (
+      sampleKey &&
+      to === latest &&
+      readers[0].isLatestHeadSample(heads[0].sampleVersion!)
+    ) {
+      if (this.pendingSamples.size >= 1024)
+        this.pendingSamples.delete(this.pendingSamples.keys().next().value!);
+      this.pendingSamples.set(sampleKey, {
+        scope: readers[0].readScope,
+        version: heads[0].sampleVersion!,
+        observation: structuredClone(pending),
+      });
     }
     return pending;
   }

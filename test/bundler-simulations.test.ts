@@ -1,3 +1,4 @@
+import { privateKeyToAddress } from 'viem/accounts';
 import { expect, it } from 'vitest';
 import { maximumSponsorGasLimit } from '../src/execution/defaults.js';
 import {
@@ -104,7 +105,9 @@ it('bounds unsigned gas against the deployed EntryPoint without signing, broadca
     reorg = false,
     unexpected = false,
     fundingFailure = false,
-    callGas = '0x30000';
+    callGas = '0x30000',
+    expectedEntry = address,
+    expectedCaller = operation.sender;
   const request = async (
     method: string,
     params: unknown[],
@@ -125,8 +128,9 @@ it('bounds unsigned gas against the deployed EntryPoint without signing, broadca
     }
     expect(method).toBe('eth_call');
     calls++;
-    const tx = params[0] as { to: string; data: string };
-    expect(tx.to).toBe(address);
+    const tx = params[0] as { to: string; data: string; from: string };
+    expect(tx.to).toBe(expectedEntry);
+    expect(tx.from).toBe(expectedCaller);
     expect(params[1]).toBe(block.number);
     expect(params).toHaveLength(2);
     const gas =
@@ -159,6 +163,24 @@ it('bounds unsigned gas against the deployed EntryPoint without signing, broadca
   expect(result.callGasLimit).toBe('0x30000');
   expect(calls).toBeLessThanOrEqual(10);
   expect(operation).toEqual(before);
+  expectedEntry = '0x433709009B8330FDa32311DF1C2AFA402eD8D009';
+  const executorKey = ('0x' + '17'.repeat(32)) as `0x${string}`;
+  expectedCaller = privateKeyToAddress(executorKey);
+  expect(expectedCaller).not.toBe(operation.sender);
+  expect(
+    (
+      await estimateNativeUserOperationGas({
+        ...input,
+        entryPoint: expectedEntry,
+        executorKey,
+      })
+    ).callGasLimit,
+  ).toBe('0x30000');
+  await expect(
+    estimateNativeUserOperationGas({ ...input, entryPoint: expectedEntry }),
+  ).rejects.toThrow();
+  expectedEntry = address;
+  expectedCaller = operation.sender;
   callGas = '0x124f80';
   const composed = {
     ...input,

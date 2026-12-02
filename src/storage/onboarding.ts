@@ -1,6 +1,7 @@
 import {
   registerStateAccess,
   recordValues,
+  selectBatchLaneWork,
   type CollectionName,
 } from '../onboarding/records.js';
 import { RecordIndexes } from './record-index.js';
@@ -9,6 +10,18 @@ export { scopedCollection } from './network-scope.js';
 import { providerNetwork, type ProviderNetwork } from '../networks.js';
 import type { OnboardingStore, ProviderState } from '../onboarding/types.js';
 import type { StorageConnection } from './connection.js';
+import type { SponsorshipAdmission } from '../sponsorship/admission.js';
+import type { UserOperationBatch } from '../sponsorship/execution-types.js';
+import {
+  compactSettledEvidence,
+  hasSettledEvidence,
+  pruneSettledBatch,
+  restoreSettledEvidence,
+} from './settled-evidence.js';
+import {
+  decodeSponsorshipRecord,
+  encodeSponsorshipRecord,
+} from './sponsorship-record.js';
 
 const collections = [
   'verifiedUsers',
@@ -16,6 +29,7 @@ const collections = [
   'managementCommands',
   'supportedActions',
   'safeWalletAccounts',
+  'safeWalletSetupJournals',
   'uniswapXOrders',
   'assetReservations',
   'assetBudgetBindings',
@@ -49,14 +63,19 @@ function knownCollection(value: string) {
 }
 
 /** Hydrate a row only when read; nested changes are compared before committing. */
-function lazyJson(target: object, key: string, load: () => string) {
+function lazyJson(
+  target: object,
+  key: string,
+  load: () => string,
+  decode: (encoded: string) => unknown = JSON.parse,
+) {
   let materialized = false;
   let value: unknown;
   let encoded: string | undefined;
   const original = () => (encoded ??= load());
   const get = () => {
     if (!materialized) {
-      value = JSON.parse(original());
+      value = decode(original());
       materialized = true;
     }
     return value;
@@ -89,6 +108,17 @@ export function sqliteOnboardingStore(
   allNetworkAccounts = false,
   readOnly = false,
 ): OnboardingStore {
+  const decodeRecord = (
+    logical: CollectionName,
+    physical: string,
+    id: string,
+    encoded: string,
+  ) => {
+    const restored = restoreSettledEvidence(connection, physical, id, encoded);
+    return logical === 'sponsorships'
+      ? decodeSponsorshipRecord(connection, restored)
+      : JSON.parse(restored);
+  };
   return {
     read: (operation) =>
       sqliteOnboardingStore(
@@ -98,7 +128,8 @@ export function sqliteOnboardingStore(
         true,
       ).transaction(operation),
     async transaction<T>(operation: (state: ProviderState) => T): Promise<T> {
-      return connection.transaction(() => {
+      let detached!: T;
+      connection.transaction(() => {
         const indexes = new RecordIndexes(connection);
         const state = {
           format: 'moovha-onboarding-1',
@@ -141,16 +172,21 @@ export function sqliteOnboardingStore(
             sources.set(key, physical);
             encode.set(
               key,
-              lazyJson(value, id, () => {
-                if (original !== undefined) return original;
-                const record = connection.get(
-                  'SELECT record FROM onboarding_records WHERE collection=? AND id=?',
-                  physical,
-                  id,
-                );
-                if (typeof record?.record !== 'string') throw new Error();
-                return record.record;
-              }),
+              lazyJson(
+                value,
+                id,
+                () => {
+                  if (original !== undefined) return original;
+                  const record = connection.get(
+                    'SELECT record FROM onboarding_records WHERE collection=? AND id=?',
+                    physical,
+                    id,
+                  );
+                  if (typeof record?.record !== 'string') throw new Error();
+                  return record.record;
+                },
+                (encoded) => decodeRecord(collection, physical, id, encoded),
+              ),
             );
             previous.add(key);
           };
@@ -327,6 +363,103 @@ export function sqliteOnboardingStore(
               )
               .slice(0, limit);
           },
+          batchLaneWork(configurations, afterSender, limit) {
+            const collection = 'userOperationBatches';
+            // A caller that has edited this collection must include its uncommitted overlay.
+            if (
+              Object.keys(targets.get(collection)!()).length ||
+              checkedIds.get(collection)!.size
+            ) {
+              const entries = Object.values(
+                state.userOperationBatches ?? {},
+              ).filter((entry) =>
+                configurations.includes(entry.configurationHash),
+              );
+              return selectBatchLaneWork(entries, afterSender, limit);
+            }
+            const physical = physicals.get(collection)![0];
+            const senders = new Set<string>();
+            for (const configuration of configurations)
+              for (const sender of indexes.pendingBatchLanes(
+                physical,
+                configuration,
+                afterSender,
+                limit,
+              ))
+                senders.add(sender);
+            const entries: NonNullable<
+              ProviderState['userOperationBatches']
+            >[string][] = [];
+            for (const sender of [...senders].sort().slice(0, limit)) {
+              const heads = [];
+              for (const configuration of configurations) {
+                const id = indexes.batchLaneHead(
+                  physical,
+                  configuration,
+                  sender,
+                );
+                if (id) {
+                  const entry = read(collection, id) as NonNullable<
+                    ProviderState['userOperationBatches']
+                  >[string];
+                  if (
+                    entry &&
+                    configurations.includes(entry.configurationHash) &&
+                    entry.metadata.sender.toLowerCase() === sender &&
+                    !['included', 'complete', 'expired', 'failed'].includes(
+                      entry.stage,
+                    )
+                  )
+                    heads.push(entry);
+                }
+              }
+              if (!heads.length) continue;
+              entries.push(...heads);
+              const sequence = Math.min(
+                ...heads.map((entry) => entry.sequence),
+              );
+              for (const configuration of configurations) {
+                const id = indexes.batchLaneHead(
+                  physical,
+                  configuration,
+                  sender,
+                  sequence,
+                );
+                if (id)
+                  entries.push(
+                    read(collection, id) as NonNullable<
+                      ProviderState['userOperationBatches']
+                    >[string],
+                  );
+              }
+            }
+            return selectBatchLaneWork(entries, afterSender, limit);
+          },
+          maximumBatchSequence(sender) {
+            const collection = 'userOperationBatches';
+            const target = targets.get(collection)!();
+            const touched = new Set([
+              ...Object.keys(target),
+              ...checkedIds.get(collection)!,
+            ]);
+            const candidates = new Set(touched);
+            for (const physical of physicals.get(collection)!)
+              for (const id of indexes.batchSequenceTail(
+                physical,
+                sender,
+                touched.size + 1,
+              ))
+                candidates.add(id);
+            let maximum = 0;
+            for (const id of candidates) {
+              const row = read(collection, id) as
+                | NonNullable<ProviderState['userOperationBatches']>[string]
+                | undefined;
+              if (row?.metadata.sender.toLowerCase() === sender)
+                maximum = Math.max(maximum, row.sequence);
+            }
+            return maximum;
+          },
           append(event) {
             if (originalAudit) state.audit.push(event);
             else pendingAudit.push(structuredClone(event));
@@ -336,7 +469,7 @@ export function sqliteOnboardingStore(
         if (result && typeof (result as { then?: unknown }).then === 'function')
           throw new Error();
         // Returned snapshots must be detached while original rows still exist.
-        const detached = structuredClone(result);
+        detached = structuredClone(result);
         if (
           Object.keys(state).some(
             (key) =>
@@ -382,20 +515,46 @@ export function sqliteOnboardingStore(
               continue;
             }
             const encoded = JSON.stringify(target[id]);
+            const original = cell?.original();
+            const archived =
+              original !== undefined && hasSettledEvidence(original);
+            const physical =
+              sources.get(key) ?? scopedCollection(collection, network);
             if (
-              !cell ||
-              (cell.original() !== encoded &&
-                (!readOnly ||
-                  JSON.stringify(JSON.parse(cell.original())) !== encoded))
+              original === undefined ||
+              (original !== encoded &&
+                (!(readOnly || archived || collection === 'sponsorships') ||
+                  JSON.stringify(
+                    decodeRecord(collection, physical, id, original),
+                  ) !== encoded))
             ) {
-              const physical =
-                sources.get(key) ?? scopedCollection(collection, network);
+              let stored =
+                collection === 'sponsorships' && !readOnly
+                  ? encodeSponsorshipRecord(
+                      connection,
+                      target[id] as SponsorshipAdmission,
+                    )
+                  : encoded;
+              if (!readOnly && archived)
+                stored = compactSettledEvidence(
+                  connection,
+                  physical,
+                  id,
+                  stored,
+                );
               connection.run(
                 'INSERT INTO onboarding_records(collection,id,record) VALUES(?,?,?) ON CONFLICT(collection,id) DO UPDATE SET record=excluded.record',
                 physical,
                 id,
-                encoded,
+                stored,
               );
+              if (
+                !readOnly &&
+                collection === 'userOperationBatches' &&
+                (target[id] as UserOperationBatch | undefined)?.stage ===
+                  'complete'
+              )
+                pruneSettledBatch(connection, physical, id, stored);
             }
             previous.delete(key);
           }
@@ -415,8 +574,8 @@ export function sqliteOnboardingStore(
             'INSERT INTO onboarding_audit(record) VALUES(?)',
             JSON.stringify(network ? { ...event, network } : event),
           );
-        return detached;
       }, readOnly);
+      return detached;
     },
   };
 }

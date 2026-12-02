@@ -1,10 +1,11 @@
 import { currentRuntimePolicy } from '../src/runtime-configuration/authority.js';
 import { fingerprint } from '../src/onboarding/policy.js';
+import { getRecord, removeRecord } from '../src/onboarding/records.js';
 import { Safe4337Verifier } from '../src/sponsorship/verifier.js';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { Transaction, Wallet, keccak256 } from 'ethers';
+import { Transaction, Wallet, keccak256, toQuantity } from 'ethers';
 import { expect, it, vi, afterEach } from 'vitest';
 import { fixture } from './helpers/safe-4337.js';
 import { SafeWalletRuntime } from '../src/sponsorship/safe-wallet.js';
@@ -82,6 +83,7 @@ async function bootstrap(
   config.network = 'base-sepolia';
   config.policy = f.onboarding.policy;
   config.activation.enabled = true;
+  config.executionScheduling = { bundlerExecutors: 1 };
   config.safeWallet = {
     profile: 'safe-only-4337-v1',
     genesisHash: genesis,
@@ -100,6 +102,7 @@ async function bootstrap(
     paymasterDepositWei: '10',
   };
   const submitted: Transaction[] = [];
+  const balances = new Map<string, bigint>();
   let broadcasts = 0,
     included = false;
   let dispatched!: () => void;
@@ -148,7 +151,20 @@ async function bootstrap(
         result = '0x186a0';
         break;
       case 'eth_getBalance':
-        result = fundingBalance;
+        if (balances.size) {
+          const address = String(b.params[0]).toLowerCase();
+          const transfers = included
+            ? submitted.filter(
+                (transaction) => transaction.to?.toLowerCase() === address,
+              )
+            : [];
+          result = toQuantity(
+            transfers.reduce(
+              (balance, transaction) => balance + transaction.value,
+              balances.get(address) ?? 0n,
+            ),
+          );
+        } else result = fundingBalance;
         break;
       case 'eth_getTransactionCount':
         result = '0x0';
@@ -194,7 +210,7 @@ async function bootstrap(
     }
     return Response.json({ jsonrpc: '2.0', id: b.id, result });
   }) as typeof fetch;
-  const createRuntime = () =>
+  const createRuntime = (transport: typeof fetch = request) =>
     new SafeWalletRuntime(
       config,
       f.db,
@@ -205,15 +221,21 @@ async function bootstrap(
       new ApplicationCredentialCipher(Buffer.alloc(32, 7).toString('base64')),
       f.directory,
       'offline-bundler-authorization-with-32-characters',
-      request,
+      transport,
     );
   const runtime = createRuntime();
   const stored = () =>
-    f.db.onboardingStore.transaction(
-      (s) =>
+    f.db.onboardingStore.transaction((s) => {
+      const infrastructure =
         s.deploymentBindings!['service-v1'].runtimeConfiguration!
-          .safeWalletInfrastructure?.[applicationId],
-    );
+          .safeWalletInfrastructure?.[applicationId];
+      if (infrastructure)
+        return {
+          ...infrastructure,
+          transactions: getRecord(s, 'safeWalletSetupJournals', applicationId)
+            .transactions,
+        };
+    });
   const budget = () =>
     f.db.budget(
       applicationGasBudgetId(
@@ -227,9 +249,11 @@ async function bootstrap(
     config,
     runtime,
     createRuntime,
+    request,
     applicationId,
     stored,
     budget,
+    balances,
     didDispatch,
     submitted,
     get broadcasts() {
@@ -240,6 +264,69 @@ async function bootstrap(
     },
   };
 }
+it('funds a retained second executor under the existing setup allowance before publishing it', async () => {
+  const t = await bootstrap('10000000', 0, 0, '0x1', true);
+  await t.runtime.prepareFundingAddress(t.f.operatorContext, t.applicationId);
+  await t.f.db.onboardingStore.transaction((state) => {
+    const infrastructure =
+      state.deploymentBindings!['service-v1'].runtimeConfiguration!
+        .safeWalletInfrastructure![t.applicationId];
+    infrastructure.paymaster = {
+      address: Wallet.createRandom().address,
+      codeHash: t.config.safeWallet!.module.codeHash,
+    };
+  });
+  const legacy = (await t.stored())!;
+  t.balances.set(legacy.fundingAddress.toLowerCase(), 1000000000n);
+  t.balances.set(legacy.executor.address.toLowerCase(), 20n);
+  const publication = async () =>
+    JSON.parse(
+      await readFile(
+        resolve(
+          t.f.directory,
+          t.config.safeWallet!.runtimeDirectory,
+          t.applicationId + '.json',
+        ),
+        'utf8',
+      ),
+    ) as { executorKey: string; additionalExecutorKey?: string };
+  await t.runtime.ensure(t.f.operatorContext, t.applicationId);
+  const original = await publication();
+  expect(original.additionalExecutorKey === undefined).toBe(true);
+
+  delete t.config.executionScheduling;
+  t.config.safeWallet!.maximumSetupCostWei = '1';
+  await expect(
+    t.runtime.ensure(t.f.operatorContext, t.applicationId),
+  ).rejects.toMatchObject({ reason: 'limit-reached' });
+  const retained = (await t.stored())!.additionalExecutor!;
+  expect(retained.published).toBeUndefined();
+  expect((await publication()).additionalExecutorKey === undefined).toBe(true);
+  expect(t.broadcasts).toBe(0);
+
+  t.config.safeWallet!.maximumSetupCostWei = '10000000000';
+  const setup = t.createRuntime().ensure(t.f.operatorContext, t.applicationId);
+  await Promise.race([t.didDispatch, setup]);
+  t.include();
+  await setup;
+  expect(t.broadcasts).toBe(1);
+  expect(t.submitted[0].value).toBe(10n);
+  expect(t.submitted[0].to === retained.address).toBe(true);
+  const active = await publication();
+  expect(active.executorKey === original.executorKey).toBe(true);
+  expect(
+    new Wallet(active.additionalExecutorKey!).address === retained.address,
+  ).toBe(true);
+  expect((await t.stored())?.additionalExecutor?.published).toBe(true);
+
+  t.config.executionScheduling = { bundlerExecutors: 1 };
+  await t.createRuntime().ensure(t.f.operatorContext, t.applicationId);
+  expect(
+    (await publication()).additionalExecutorKey ===
+      active.additionalExecutorKey,
+  ).toBe(true);
+  expect(t.broadcasts).toBe(1);
+});
 it('prepares a stable encrypted fee address while execution is disabled without chain access or spending', async () => {
   const t = await bootstrap('10000000');
   t.config.activation.enabled = false;
@@ -422,7 +509,62 @@ it('retains an unsigned setup plan and stable infrastructure identities when the
   expect(again.transactions[0].id).toBe(first.transactions[0].id);
   expect(t.broadcasts).toBe(0);
 });
-it('reserves setup gas once and recovers an included original transaction after a lost broadcast response without another nonce or broadcast', async () => {
+it.each([429, 503])(
+  'rechecks authority and retries the identical funding transaction on another RPC after HTTP %s',
+  async (status) => {
+    const t = await bootstrap('10000000', 0, 0, '0x1', true);
+    const endpoints = [
+      'https://rpc.example.test',
+      'https://alternate.example.test',
+    ];
+    t.f.runtime.rpcEndpoints = async (_id, kind) =>
+      kind === 'rpc-observation' ? [] : endpoints;
+    t.f.runtime.withRpc = async (_id, work) => work(endpoints);
+    const writes: { endpoint: string; raw: string }[] = [];
+    const transport = (async (url, init) => {
+      const body = JSON.parse(String(init?.body));
+      if (body.method === 'eth_sendRawTransaction') {
+        writes.push({ endpoint: String(url), raw: body.params[0] });
+        if (writes.length === 1) return new Response('{}', { status });
+      }
+      return t.request(url, init);
+    }) as typeof fetch;
+    const runtime = t.createRuntime(transport);
+    await runtime.prepareFundingAddress(t.f.operatorContext, t.applicationId);
+    const sender = runtime as unknown as {
+      send(
+        applicationId: string,
+        purpose: string,
+        transaction: { to: string; value: string },
+        beforeEffect: () => Promise<void>,
+      ): Promise<unknown>;
+    };
+    const authorize = vi.fn(async () => {});
+    const sending = sender.send(
+      t.applicationId,
+      'paymaster-deposit-0',
+      { to: Wallet.createRandom().address, value: '10' },
+      authorize,
+    );
+    void sending.catch(() => undefined);
+    await vi.waitFor(() => expect(t.broadcasts).toBe(1), { timeout: 3000 });
+    t.include();
+    await sending;
+
+    expect(writes).toHaveLength(2);
+    expect(new Set(writes.map(({ endpoint }) => endpoint)).size).toBe(2);
+    expect(new Set(writes.map(({ raw }) => raw)).size).toBe(1);
+    expect(authorize).toHaveBeenCalledTimes(3);
+    expect(t.submitted.map(({ nonce }) => nonce)).toEqual([0]);
+    const retained = (await t.stored())!.transactions;
+    expect(retained).toHaveLength(1);
+    expect(retained[0].submitted).toBe(true);
+    expect(retained[0].settled).toBe(true);
+    expect((await t.budget())?.reserved).toBe(retained[0].feeReserveWei);
+  },
+);
+
+it('recovers an inline setup attempt after a lost broadcast response without another nonce or reservation', async () => {
   const t = await bootstrap('10000000');
   t.config.activation.enabled = false;
   vi.useFakeTimers();
@@ -444,10 +586,28 @@ it('reserves setup gas once and recovers an included original transaction after 
   await vi.advanceTimersByTimeAsync(31000);
   expect(await rejected).toMatchObject({ code: 'wallet_attempt_pending' });
   vi.useRealTimers();
+  await t.f.db.onboardingStore.transaction((s) => {
+    const legacy =
+      s.deploymentBindings!['service-v1'].runtimeConfiguration!
+        .safeWalletInfrastructure![t.applicationId];
+    legacy.transactions = first.transactions;
+    removeRecord(s, 'safeWalletSetupJournals', t.applicationId);
+  });
+  await t.f.runtime.initialize();
+  await t.f.runtime.initialize();
+  await t.f.db.onboardingStore.read!((s) => {
+    const legacy =
+      s.deploymentBindings!['service-v1'].runtimeConfiguration!
+        .safeWalletInfrastructure![t.applicationId];
+    expect(legacy).not.toHaveProperty('transactions');
+    expect(
+      getRecord(s, 'safeWalletSetupJournals', t.applicationId).transactions,
+    ).toEqual(first.transactions);
+  });
   t.include();
   // The offline receipt is found, then intentionally mismatched paymaster bytecode prevents activation.
   await expect(
-    t.runtime.ensure(t.f.operatorContext, t.applicationId),
+    t.createRuntime().ensure(t.f.operatorContext, t.applicationId),
   ).rejects.toMatchObject({ code: 'wallet_authorization_denied' });
   const after = (await t.stored())!;
   expect(after.transactions).toHaveLength(1);
@@ -460,6 +620,47 @@ it('reserves setup gas once and recovers an included original transaction after 
   ).toMatchObject({ state: 'pending' });
   expect(t.broadcasts).toBe(1);
   expect((await t.budget())!.reserved).toBe(before!.reserved);
+});
+
+it('rolls back every inline setup migration when a retained copy conflicts', async () => {
+  const t = await bootstrap('1');
+  await t.runtime
+    .ensure(t.f.operatorContext, t.applicationId)
+    .catch(() => undefined);
+  const before = (await t.stored())!;
+  expect(before.transactions).toHaveLength(1);
+  const otherApplication = 'a'.repeat(64);
+  await t.f.db.onboardingStore.transaction((s) => {
+    const registry = s.deploymentBindings!['service-v1'].runtimeConfiguration!;
+    const infrastructure = registry.safeWalletInfrastructure![t.applicationId];
+    registry.safeWalletInfrastructure = {
+      [otherApplication]: {
+        ...infrastructure,
+        applicationId: otherApplication,
+        transactions: [],
+      },
+      [t.applicationId]: { ...infrastructure, transactions: [] },
+    };
+  });
+  await expect(t.f.runtime.initialize()).rejects.toMatchObject({
+    code: 'wallet_provider_configuration',
+  });
+  await t.f.db.onboardingStore.read!((s) => {
+    const registry = s.deploymentBindings!['service-v1'].runtimeConfiguration!;
+    expect(
+      registry.safeWalletInfrastructure![otherApplication].transactions,
+    ).toEqual([]);
+    expect(
+      registry.safeWalletInfrastructure![t.applicationId].transactions,
+    ).toEqual([]);
+    expect(
+      getRecord(s, 'safeWalletSetupJournals', otherApplication),
+    ).toBeUndefined();
+    expect(
+      getRecord(s, 'safeWalletSetupJournals', t.applicationId).transactions,
+    ).toEqual(before.transactions);
+  });
+  expect(t.broadcasts).toBe(0);
 });
 
 it('rejects an application attempting provider bootstrap before creating infrastructure keys or financial effects', async () => {
@@ -516,12 +717,14 @@ it('shares one batch snapshot while a stalled account leaves other account worke
   };
   worker.drivers.set('slow', slow);
   worker.drivers.set('fast', fast);
+  t.runtime['activeDrivers'].set(slow as never, () => true);
+  t.runtime['activeDrivers'].set(fast as never, () => true);
   try {
     await worker.runWallets();
     expect(slow.runOnce).toHaveBeenCalledOnce();
     expect(fast.runOnce).toHaveBeenCalledOnce();
     expect(slow.runOnce.mock.calls[0]).toEqual(fast.runOnce.mock.calls[0]);
-    await Promise.resolve();
+    await t.runtime['walletRuns'].get(fast as never);
     await worker.runWallets();
     expect(slow.runOnce).toHaveBeenCalledOnce();
     expect(fast.runOnce).toHaveBeenCalledTimes(2);
@@ -588,7 +791,7 @@ it('revalidates a ready legacy Safe without repeating setup reads or signing, an
     const infra =
       s.deploymentBindings!['service-v1'].runtimeConfiguration!
         .safeWalletInfrastructure![t.applicationId];
-    infra.transactions = [];
+    s.safeWalletSetupJournals![t.applicationId].transactions = [];
     infra.paymaster = t.f.config.acceptance.paymaster;
     const snapshot = currentRuntimePolicy(s, t.f.context.principal);
     const revision = fingerprint(['financial-terms', snapshot]);
@@ -631,9 +834,7 @@ it('preserves completed historical setup records without admitting their retired
     .ensure(t.f.operatorContext, t.applicationId)
     .catch(() => undefined);
   await t.f.db.onboardingStore.transaction((s) => {
-    const tx =
-      s.deploymentBindings!['service-v1'].runtimeConfiguration!
-        .safeWalletInfrastructure![t.applicationId].transactions[0];
+    const tx = s.safeWalletSetupJournals![t.applicationId].transactions[0];
     tx.included = true;
     tx.hash = '0x' + '11'.repeat(32);
     (tx.request as unknown as { kind: string }).kind = 'relay_transaction';
@@ -646,11 +847,8 @@ it('preserves completed historical setup records without admitting their retired
   expect(await t.stored()).toEqual(before);
   expect(t.broadcasts).toBe(0);
   await t.f.db.onboardingStore.transaction((s) => {
-    s.deploymentBindings![
-      'service-v1'
-    ].runtimeConfiguration!.safeWalletInfrastructure![
-      t.applicationId
-    ].transactions[0].included = false;
+    s.safeWalletSetupJournals![t.applicationId].transactions[0].included =
+      false;
   });
   await expect(observer.recoverSetup(t.applicationId)).rejects.toMatchObject({
     code: 'wallet_attempt_pending',
@@ -925,6 +1123,17 @@ it('refreshes cached wallet drivers after accepted fee terms change and serializ
       t.applicationId
     ].paymaster = t.f.config.acceptance.paymaster;
   });
+  const store = t.f.db.onboardingStore;
+  const transaction = store.transaction.bind(store);
+  let setupJournalSnapshots = 0;
+  const reads = vi.spyOn(store, 'transaction').mockImplementation((work) =>
+    transaction((state) => {
+      const result = work(state);
+      if (result && typeof result === 'object' && 'transactions' in result)
+        setupJournalSnapshots++;
+      return result;
+    }),
+  );
   try {
     const first = await t.runtime.driver(
       t.applicationId,
@@ -966,8 +1175,10 @@ it('refreshes cached wallet drivers after accepted fee terms change and serializ
     ).rejects.toMatchObject({ code: 'wallet_authorization_denied' });
     expect(t.broadcasts).toBe(0);
     expect(t.f.state.signs).toBe(0);
+    expect(setupJournalSnapshots).toBe(0);
   } finally {
     await t.runtime.close();
+    reads.mockRestore();
   }
 });
 
@@ -1015,6 +1226,113 @@ it('publishes concurrent readiness updates atomically without temporary-file col
   expect(t.broadcasts).toBe(0);
 });
 
+it('publishes the complete allowlist and restores only wallets with retained work', async () => {
+  const t = await bootstrap('1');
+  await t.runtime
+    .ensure(t.f.operatorContext, t.applicationId)
+    .catch(() => undefined);
+  const extra = Array.from({ length: 6 }, () => ({
+    accountId: randomUUID(),
+    address: Wallet.createRandom().address,
+  }));
+  const addWallets = async (wallets: typeof extra) =>
+    t.f.db.onboardingStore.transaction((state) => {
+      state.deploymentBindings![
+        'service-v1'
+      ].runtimeConfiguration!.safeWalletInfrastructure![
+        t.applicationId
+      ].paymaster = t.f.config.acceptance.paymaster;
+      const first = Object.values(state.safeWalletAccounts!)[0];
+      for (const { accountId, address } of wallets) {
+        state.safeWalletAccounts![accountId] = {
+          ...first,
+          accountId,
+          binding: { ...first.binding, accountId, address },
+        };
+      }
+    });
+  const [queued, included, expired, released, completed, addedLater] = extra;
+  const restored = extra.slice(0, 3);
+  const ready = extra.slice(0, 5);
+  await addWallets(ready);
+  await t.f.db.onboardingStore.transaction((state) => {
+    for (const [wallet, stage] of [
+      [queued, 'queued'],
+      [included, 'included'],
+      [expired, 'expired'],
+      [released, 'expired'],
+      [completed, 'complete'],
+    ] as const) {
+      const id = randomUUID();
+      (state.userOperationBatches ??= {})[id] = {
+        id,
+        input: { account_id: wallet.accountId },
+        metadata: { sender: wallet.address },
+        operationId: id,
+        stage,
+      } as never;
+      if (stage === 'expired') {
+        (state.userOperationExecutions ??= {})[id] = {
+          observation: { state: 'expired', expiry: { finalizedBlock: '16' } },
+        } as never;
+        (state.supportedActions ??= {})[id] = {
+          nonceReleased: wallet === released,
+        } as never;
+      }
+    }
+  });
+  const runtime = t.createRuntime();
+  const publication = vi.spyOn(
+    runtime as unknown as {
+      writeBundler(applicationId: string): Promise<unknown>;
+    },
+    'writeBundler',
+  );
+  const drivers = (runtime as unknown as { drivers: Map<string, unknown> })
+    .drivers;
+  const driverKey = (id: string) => t.applicationId + ':' + id;
+  const publishedAccounts = async () =>
+    (
+      JSON.parse(
+        await readFile(
+          resolve(
+            t.f.directory,
+            '.provider-data/bundler',
+            t.applicationId + '.json',
+          ),
+          'utf8',
+        ),
+      ) as { accounts: string[] }
+    ).accounts.sort();
+  try {
+    await runtime.start();
+    expect(publication).toHaveBeenCalledOnce();
+    expect(drivers.size).toBe(restored.length);
+    for (const { accountId } of restored)
+      expect(drivers.has(driverKey(accountId))).toBe(true);
+    expect(await publishedAccounts()).toEqual(
+      [t.f.operation.sender, ...ready.map(({ address }) => address)].sort(),
+    );
+
+    const idleId = t.f.grant.account_id!;
+    const activated = await runtime.driver(t.applicationId, idleId);
+    expect(drivers.get(driverKey(idleId))).toBe(activated);
+    expect(publication).toHaveBeenCalledTimes(2);
+
+    await addWallets([addedLater]);
+    await runtime.driver(t.applicationId, addedLater.accountId);
+    expect(publication).toHaveBeenCalledTimes(3);
+    expect(await publishedAccounts()).toEqual(
+      [t.f.operation.sender, ...extra.map(({ address }) => address)].sort(),
+    );
+    expect(t.broadcasts).toBe(0);
+    expect(t.f.state.signs).toBe(0);
+  } finally {
+    await runtime.close();
+    await t.runtime.close();
+  }
+});
+
 it('retains the acknowledged nonce tail across a database and service restart', async () => {
   const t = await bootstrap('1000000000', 0, 0, '0x1', true);
   vi.useFakeTimers();
@@ -1059,7 +1377,7 @@ it('retains the complete original deployment recipe before attempting its transa
   const historicalSetup = structuredClone((await t.stored())!.transactions[0]);
   await t.f.db.onboardingStore.transaction((s) => {
     const r = s.deploymentBindings!['service-v1'].runtimeConfiguration!;
-    r.safeWalletInfrastructure![t.applicationId].transactions = [];
+    s.safeWalletSetupJournals![t.applicationId].transactions = [];
     r.safeWalletInfrastructure![t.applicationId].paymaster =
       t.f.config.acceptance.paymaster;
     delete s.safeWalletAccounts![t.f.grant.account_id!];
@@ -1121,19 +1439,16 @@ it('retains the complete original deployment recipe before attempting its transa
     }),
   );
   await t.f.db.onboardingStore.transaction((s) => {
-    const r = s.deploymentBindings!['service-v1'].runtimeConfiguration!;
     delete s.safeWalletAccounts![t.f.grant.account_id!].recovery;
-    r.safeWalletInfrastructure![t.applicationId].transactions = [];
+    s.safeWalletSetupJournals![t.applicationId].transactions = [];
   });
   await expect(
     t.runtime.recoveryManifest(t.f.context, t.f.grant.account_id!),
   ).rejects.toMatchObject({ code: 'wallet_authorization_denied' });
   await t.f.db.onboardingStore.transaction((s) => {
-    s.deploymentBindings![
-      'service-v1'
-    ].runtimeConfiguration!.safeWalletInfrastructure![
-      t.applicationId
-    ].transactions.push(historicalSetup);
+    s.safeWalletSetupJournals![t.applicationId].transactions.push(
+      historicalSetup,
+    );
   });
   expect(
     await t.runtime.recoveryManifest(t.f.context, t.f.grant.account_id!),
@@ -1162,6 +1477,7 @@ it('retains the complete original deployment recipe before attempting its transa
 
 it('bounds historical observation batches without blocking admission and rotates to the remaining wallets', async () => {
   const t = await bootstrap('10000000000');
+  vi.useFakeTimers({ toFake: ['performance'] });
   let release!: () => void;
   const gate = new Promise<boolean>((resolve) => {
     release = () => resolve(true);
@@ -1176,7 +1492,10 @@ it('bounds historical observation batches without blocking admission and rotates
     runWallets(): Promise<void>;
     settlement?: Promise<void>;
   };
-  drivers.forEach((driver, index) => worker.drivers.set(String(index), driver));
+  drivers.forEach((driver, index) => {
+    worker.drivers.set(String(index), driver);
+    t.runtime['activeDrivers'].set(driver as never, () => true);
+  });
   try {
     await worker.runWallets();
     expect(
@@ -1200,6 +1519,7 @@ it('bounds historical observation batches without blocking admission and rotates
       expect(driver.settleOnce).not.toHaveBeenCalled();
     release();
     await worker.settlement;
+    await vi.advanceTimersByTimeAsync(1000);
     await worker.runWallets();
     await worker.settlement;
     for (const driver of drivers.slice(10))
@@ -1210,6 +1530,45 @@ it('bounds historical observation batches without blocking admission and rotates
     await t.runtime.close();
   }
 });
+
+it.each([undefined, 0.25])(
+  'keeps historical observation on its own cadence while new execution wakes continue (%s seconds)',
+  async (interval) => {
+    const t = await bootstrap('10000000000');
+    if (interval !== undefined)
+      t.config.executionScheduling = { pollIntervalSeconds: interval };
+    vi.useFakeTimers({ toFake: ['performance'] });
+    const driver = {
+      runOnce: vi.fn(async () => {}),
+      settleOnce: vi.fn(async () => false),
+      stop: async () => {},
+    };
+    const worker = t.runtime as unknown as {
+      drivers: Map<string, unknown>;
+      runWallets(): Promise<void>;
+      settlement?: Promise<void>;
+    };
+    worker.drivers.set('active', driver);
+    t.runtime['activeDrivers'].set(driver as never, () => true);
+    const milliseconds = (interval ?? 1) * 1000;
+    try {
+      for (let i = 0; i < 10; i++) {
+        await worker.runWallets();
+        await t.runtime['walletRuns'].get(driver as never);
+        await worker.settlement;
+        await vi.advanceTimersByTimeAsync(milliseconds / 10);
+      }
+      expect(driver.runOnce).toHaveBeenCalledTimes(10);
+      expect(driver.settleOnce).toHaveBeenCalledOnce();
+      await worker.runWallets();
+      await worker.settlement;
+      expect(driver.runOnce).toHaveBeenCalledTimes(11);
+      expect(driver.settleOnce).toHaveBeenCalledTimes(2);
+    } finally {
+      await t.runtime.close();
+    }
+  },
+);
 
 it('admits creator-only Safe setup before KYC and rechecks suspension before returning an address', async () => {
   const t = await bootstrap('1');
@@ -1236,7 +1595,7 @@ it('admits creator-only Safe setup before KYC and rechecks suspension before ret
     const infrastructure =
       s.deploymentBindings!['service-v1'].runtimeConfiguration!
         .safeWalletInfrastructure![t.applicationId];
-    infrastructure.transactions = [];
+    s.safeWalletSetupJournals![t.applicationId].transactions = [];
     infrastructure.paymaster = t.f.config.acceptance.paymaster;
   });
   const internal = t.runtime as unknown as {
@@ -1264,4 +1623,151 @@ it('admits creator-only Safe setup before KYC and rechecks suspension before ret
     code: 'wallet_authorization_denied',
   });
   expect(t.broadcasts).toBe(0);
+});
+
+it('prioritizes newly queued drivers over idle wallets while bounding the scheduled cohort', async () => {
+  const t = await bootstrap('10000000');
+  t.config.executionScheduling = {
+    driverCohortSize: 2,
+    maximumConcurrentPreparations: 2,
+    maximumQueuedPreparations: 0,
+    rpc: {
+      maximumConcurrentReads: 3,
+      maximumBackgroundReads: 1,
+      maximumQueuedReads: 5,
+    },
+  };
+  const runtime = t.createRuntime();
+  const drivers = Array.from({ length: 100 }, () => ({
+    runOnce: vi.fn(async () => {}),
+    settleOnce: vi.fn(async () => false),
+    stop: vi.fn(async () => {}),
+  }));
+  for (const [i, driver] of drivers.entries())
+    runtime['drivers'].set('offline-' + i, driver as never);
+  for (const driver of [drivers[0], drivers[1], drivers[99]])
+    runtime['activeDrivers'].set(driver as never, () => true);
+  runtime['priorityDrivers'].add(drivers[99] as never);
+  try {
+    await runtime['runWallets']();
+    expect(drivers[99].runOnce).toHaveBeenCalledOnce();
+    expect(
+      drivers.filter((driver) => driver.runOnce.mock.calls.length),
+    ).toHaveLength(2);
+    expect(runtime.schedulingStatus()).toMatchObject({
+      active: 0,
+      waiting: 0,
+      maximumActive: 2,
+      maximumWaiting: 0,
+      rpc: {
+        maximumConcurrentReads: 3,
+        maximumBackgroundReads: 1,
+        maximumQueuedReads: 5,
+        maximumQueuedBackgroundReads: 5,
+        active: 0,
+        waiting: 0,
+      },
+    });
+  } finally {
+    await runtime.close();
+  }
+});
+
+it('parks a cached wallet after it drains and wakes it after durable admission', async () => {
+  const t = await bootstrap('1');
+  await t.runtime
+    .ensure(t.f.operatorContext, t.applicationId)
+    .catch(() => undefined);
+  const publication = await t.f.db.onboardingStore.transaction((state) => {
+    state.deploymentBindings![
+      'service-v1'
+    ].runtimeConfiguration!.safeWalletInfrastructure![
+      t.applicationId
+    ].paymaster = t.f.config.acceptance.paymaster;
+    const grant = state.grants[t.f.grant.grant_id!];
+    const snapshot = currentRuntimePolicy(state, t.f.context.principal);
+    const revision = fingerprint(['financial-terms', snapshot]);
+    grant.actionPolicyRevision = revision;
+    state.requests[grant.requestId].actionPolicyRevision = revision;
+    state.requests[grant.requestId].runtimePolicy = snapshot;
+    return snapshot;
+  });
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+  const runtime = t.createRuntime();
+  try {
+    const accountId = t.f.grant.account_id!;
+    const driver = await runtime.driver(t.applicationId, accountId);
+    const work = vi.spyOn(driver, 'runOnce').mockResolvedValue();
+    const tick = async () => {
+      await runtime['runWallets']();
+      await runtime['walletRuns'].get(driver);
+      await runtime['settlement'];
+    };
+    await tick();
+    expect(work).toHaveBeenCalledOnce();
+    await tick();
+    expect(work).toHaveBeenCalledOnce();
+
+    const enqueue = () =>
+      driver.enqueue(
+        {
+          ...t.f.context,
+          principal: {
+            ...t.f.context.principal,
+            scopes: [...t.f.context.principal.scopes, 'wallet:execute'],
+          },
+        },
+        t.f.input,
+        {
+          version: '2.0.0',
+          id: randomUUID(),
+          sender: t.f.operation.sender,
+          policyHash: publication.policy_hash,
+          policyRevision: publication.revision,
+        },
+      );
+    await enqueue();
+    await tick();
+    expect(work).toHaveBeenCalledTimes(2);
+    await tick();
+    expect(work).toHaveBeenCalledTimes(3);
+    await t.f.db.onboardingStore.transaction((state) => {
+      for (const batch of Object.values(state.userOperationBatches!))
+        batch.stage = 'complete';
+    });
+
+    const store = t.f.onboarding.store;
+    const read = store.read!.bind(store);
+    let sampled!: () => void;
+    const idleRead = new Promise<void>((resolve) => {
+      sampled = resolve;
+    });
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.spyOn(store, 'read').mockImplementationOnce(async (operation) => {
+      const result = await read(operation);
+      sampled();
+      await pending;
+      return result;
+    });
+    const checking = tick();
+    try {
+      await idleRead;
+      await enqueue();
+    } finally {
+      release();
+      await checking;
+    }
+    await tick();
+    expect(work).toHaveBeenCalledTimes(5);
+    await tick();
+    expect(work).toHaveBeenCalledTimes(6);
+    expect(t.broadcasts).toBe(0);
+    expect(t.f.state.signs).toBe(0);
+  } finally {
+    await runtime.close();
+    await t.runtime.close();
+  }
 });

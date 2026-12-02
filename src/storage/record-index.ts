@@ -52,6 +52,55 @@ export class RecordIndexes {
       )
       .map((row) => String(row.id));
   }
+  pendingBatchLanes(
+    collection: string,
+    configuration: string,
+    afterSender: string | undefined,
+    limit: number,
+  ): string[] {
+    return this.connection
+      .all(
+        "SELECT value FROM onboarding_lookup_counts WHERE collection=? AND field='$pendingBatchLane' AND value>? AND value<? ORDER BY value LIMIT ?",
+        collection,
+        configuration + ':' + (afterSender ?? ''),
+        configuration + ';',
+        limit,
+      )
+      .map((row) => String(row.value).slice(configuration.length + 1));
+  }
+  batchLaneHead(
+    collection: string,
+    configuration: string,
+    sender: string,
+    beforeSequence?: number,
+  ): string | undefined {
+    const prefix = configuration + ':' + sender + ':';
+    const included = beforeSequence !== undefined;
+    return this.connection.get(
+      `SELECT id FROM onboarding_lookup WHERE collection=? AND field=? AND value>=? AND value<? ORDER BY value ${included ? 'DESC' : 'ASC'},id ${included ? 'DESC' : 'ASC'} LIMIT 1`,
+      collection,
+      included ? '$includedBatchOrder' : '$pendingBatchOrder',
+      prefix,
+      included
+        ? prefix + String(beforeSequence).padStart(16, '0')
+        : configuration + ':' + sender + ';',
+    )?.id as string | undefined;
+  }
+  batchSequenceTail(
+    collection: string,
+    sender: string,
+    limit: number,
+  ): string[] {
+    return this.connection
+      .all(
+        "SELECT id FROM onboarding_lookup WHERE collection=? AND field='$batchSequence' AND value>=? AND value<? ORDER BY value DESC,id DESC LIMIT ?",
+        collection,
+        sender + ':',
+        sender + ';',
+        limit,
+      )
+      .map((row) => String(row.id));
+  }
   count(collection: string, field: string, value: string): number {
     this.check(collection, field);
     return Number(

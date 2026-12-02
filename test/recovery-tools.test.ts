@@ -1,5 +1,14 @@
 import { schemaV2 } from '../src/storage/schema-v2.js';
-import { applicationId, schemaVersion } from '../src/storage/schema.js';
+import {
+  applicationId,
+  schemaV8Statements,
+  schemaV9Statements,
+  schemaVersion,
+  schemaV3Statements,
+  schemaV4Statements,
+  schemaV5Statements,
+  schemaV6Statements,
+} from '../src/storage/schema.js';
 import { afterEach, expect, it } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { owsCommand } from '../src/providers/ows-process.js';
@@ -71,16 +80,27 @@ async function fixture(version = schemaVersion) {
     join(source, '.provider-vault'),
   );
   let db = new DatabaseSync(join(source, '.provider-data/provider.sqlite'));
-  if (version === 2) {
+  if (version !== schemaVersion) {
     // Construct a legacy recovery fixture without invoking a downgrade on retained data.
     db.close();
     await rm(join(source, '.provider-data/provider.sqlite'));
     const legacy = new DatabaseSync(
       join(source, '.provider-data/provider.sqlite'),
     );
-    legacy.exec(schemaV2);
+    const catalogs = new Map([
+      [3, schemaV3Statements],
+      [4, schemaV4Statements],
+      [5, schemaV5Statements],
+      [6, schemaV6Statements],
+      [7, schemaV8Statements],
+      [8, schemaV8Statements],
+      [9, schemaV9Statements],
+    ]);
     legacy.exec(
-      `PRAGMA application_id=${applicationId}; PRAGMA user_version=2`,
+      version === 2 ? schemaV2 : catalogs.get(version)!.join(';\n') + ';',
+    );
+    legacy.exec(
+      `PRAGMA application_id=${applicationId}; PRAGMA user_version=${version}`,
     );
     legacy.close();
     await chmod(join(source, '.provider-data/provider.sqlite'), 0o600);
@@ -151,7 +171,7 @@ async function fixture(version = schemaVersion) {
   };
 }
 
-it.each([2, schemaVersion])(
+it.each([2, 3, 4, 5, 6, 7, 8, 9, schemaVersion])(
   'restores a schema %s snapshot with the same signer and uncertain attempt while fencing every network and container',
   async (version) => {
     const f = await fixture(version);

@@ -3,6 +3,10 @@ import type { ProviderState } from './types.js';
 export type CollectionName = Exclude<keyof ProviderState, 'format' | 'audit'>;
 export type CollectionRow<C extends CollectionName> =
   NonNullable<ProviderState[C]> extends Record<string, infer V> ? V : never;
+export interface BatchLaneWork {
+  entries: CollectionRow<'userOperationBatches'>[];
+  lastSender?: string;
+}
 export interface StateAccess {
   get(collection: CollectionName, id: string): unknown;
   set(collection: CollectionName, id: string, value: unknown): void;
@@ -20,6 +24,12 @@ export interface StateAccess {
     value?: string,
   ): string[];
   count(collection: CollectionName, field: string, value: string): number;
+  maximumBatchSequence(sender: string): number;
+  batchLaneWork(
+    configurations: readonly string[],
+    afterSender: string | undefined,
+    limit: number,
+  ): BatchLaneWork;
   append(event: ProviderState['audit'][number]): void;
 }
 const access = new WeakMap<ProviderState, StateAccess>();
@@ -67,8 +77,13 @@ export function removeRecord(
 export function recordValues(record: unknown, field: string): string[] {
   if (!record || typeof record !== 'object') return [];
   const row = record as {
-    metadata?: { sender?: string };
+    metadata?: { sender?: string; id?: string };
+    sequence?: number;
+    configurationHash?: string;
+    input?: { account_id?: string };
     stage?: string;
+    nonceReleased?: boolean;
+    status?: string;
     intent?: { account?: { address?: string }; nonce?: string };
     plan?: { review?: { swapper?: string; nonce?: string } };
     userOwner?: string;
@@ -87,11 +102,64 @@ export function recordValues(record: unknown, field: string): string[] {
     )
       ? 'no'
       : 'yes';
-  else if (field === '$actionNonce')
+  else if (field === '$batchReplay')
     value = JSON.stringify([
-      row.intent?.account?.address?.toLowerCase(),
-      row.intent?.nonce,
+      row.metadata?.sender?.toLowerCase(),
+      row.metadata?.id,
     ]);
+  else if (field === '$pendingBatchSender')
+    value = !['included', 'complete', 'expired', 'failed'].includes(
+      row.stage ?? '',
+    )
+      ? row.metadata?.sender?.toLowerCase()
+      : undefined;
+  else if (field === '$activeBatchConfiguration')
+    value = !['complete', 'expired', 'failed'].includes(row.stage ?? '')
+      ? row.configurationHash
+      : undefined;
+  else if (field === '$settlementBatchAccount')
+    value = ['included', 'expired'].includes(row.stage ?? '')
+      ? row.input?.account_id
+      : undefined;
+  else if (
+    field === '$pendingBatchLane' ||
+    field === '$pendingBatchOrder' ||
+    field === '$includedBatchOrder'
+  ) {
+    const pending = !['included', 'complete', 'expired', 'failed'].includes(
+      row.stage ?? '',
+    );
+    if (
+      typeof row.configurationHash === 'string' &&
+      typeof row.metadata?.sender === 'string' &&
+      (field === '$includedBatchOrder' ? row.stage === 'included' : pending)
+    ) {
+      const lane =
+        row.configurationHash + ':' + row.metadata.sender.toLowerCase();
+      value =
+        field === '$pendingBatchLane'
+          ? lane
+          : Number.isSafeInteger(row.sequence) && row.sequence! >= 0
+            ? lane + ':' + String(row.sequence).padStart(16, '0')
+            : undefined;
+    }
+  } else if (field === '$batchSequence')
+    value =
+      Number.isSafeInteger(row.sequence) &&
+      row.sequence! >= 0 &&
+      typeof row.metadata?.sender === 'string'
+        ? row.metadata.sender.toLowerCase() +
+          ':' +
+          String(row.sequence).padStart(16, '0')
+        : undefined;
+  else if (field === '$actionNonce')
+    value =
+      row.nonceReleased === true && row.status === 'denied'
+        ? undefined
+        : JSON.stringify([
+            row.intent?.account?.address?.toLowerCase(),
+            row.intent?.nonce,
+          ]);
   else if (field === '$orderNonce')
     value = JSON.stringify([
       row.plan?.review?.swapper?.toLowerCase(),
@@ -197,4 +265,71 @@ export function recordCount(
   return adapter
     ? adapter.count(collection, field, value)
     : matchingRecords(state, collection, field, value).length;
+}
+
+/** Latest retained lane sequence; SQLite seeks the tail rather than loading the lane's history. */
+export function maximumBatchSequence(
+  state: ProviderState,
+  sender: string,
+): number {
+  const adapter = access.get(state);
+  if (adapter) return adapter.maximumBatchSequence(sender);
+  return matchingRecords(
+    state,
+    'userOperationBatches',
+    '$batchSender',
+    sender,
+  ).reduce((maximum, entry) => Math.max(maximum, entry.sequence), 0);
+}
+
+/** Select only lane heads and their nearest included predecessor. Authority is rechecked before effects. */
+export function selectBatchLaneWork(
+  entries: CollectionRow<'userOperationBatches'>[],
+  afterSender: string | undefined,
+  limit: number,
+): BatchLaneWork {
+  const groups = new Map<string, typeof entries>();
+  for (const entry of entries) {
+    const sender = entry.metadata.sender.toLowerCase();
+    if (afterSender && sender <= afterSender) continue;
+    const group = groups.get(sender) ?? [];
+    group.push(entry);
+    groups.set(sender, group);
+  }
+  const selected: typeof entries = [];
+  let lastSender: string | undefined;
+  for (const sender of [...groups.keys()].sort()) {
+    const group = groups
+      .get(sender)!
+      .sort((a, b) => a.sequence - b.sequence || a.id.localeCompare(b.id));
+    const head = group.find(
+      (entry) =>
+        !['included', 'complete', 'expired', 'failed'].includes(entry.stage),
+    );
+    if (!head) continue;
+    if (selected.filter((entry) => entry.stage !== 'included').length >= limit)
+      break;
+    const predecessor = group
+      .filter(
+        (entry) => entry.stage === 'included' && entry.sequence < head.sequence,
+      )
+      .at(-1);
+    if (predecessor) selected.push(predecessor);
+    selected.push(head);
+    lastSender = sender;
+  }
+  return { entries: selected, ...(lastSender ? { lastSender } : {}) };
+}
+export function batchLaneWork(
+  state: ProviderState,
+  configurations: readonly string[],
+  afterSender: string | undefined,
+  limit: number,
+): BatchLaneWork {
+  const adapter = access.get(state);
+  if (adapter) return adapter.batchLaneWork(configurations, afterSender, limit);
+  const entries = Object.values(state.userOperationBatches ?? {}).filter(
+    (entry) => configurations.includes(entry.configurationHash),
+  );
+  return selectBatchLaneWork(entries, afterSender, limit);
 }

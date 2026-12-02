@@ -16,7 +16,19 @@ import { sqliteOnboardingStore } from '../src/storage/onboarding.js';
 import { RecordIndexes } from '../src/storage/record-index.js';
 import { lookupDefinitions } from '../src/storage/lookup-schema.js';
 import { schemaV2 } from '../src/storage/schema-v2.js';
-import { applicationId } from '../src/storage/schema.js';
+import {
+  applicationId,
+  approvalsOperationIndex,
+  schemaV8Statements,
+  schemaV9Statements,
+  settledEvidenceSchema,
+  schemaVersion,
+  schemaV3Statements,
+  schemaV4Statements,
+  schemaV5Statements,
+  schemaV6Statements,
+  sponsorshipPolicySnapshots,
+} from '../src/storage/schema.js';
 import { upgradeProviderDatabase } from '../src/storage/upgrade.js';
 import {
   recordValues,
@@ -350,8 +362,8 @@ it('upgrades only the exact legacy catalog atomically, preserves wallet and atte
   ).toBe(true);
   output.mockRestore();
   expect(upgradeProviderDatabase(dir)).toEqual({
-    fromVersion: 3,
-    toVersion: 3,
+    fromVersion: schemaVersion,
+    toVersion: schemaVersion,
   });
   const upgraded = new StorageConnection({ directory: dir });
   connections.push(upgraded);
@@ -409,4 +421,208 @@ it('rejects missing maintenance triggers and refuses unindexed field lookups', a
   expect(() => upgradeProviderDatabase(dir)).toThrow(
     'wallet_provider_configuration',
   );
+});
+
+it.each([
+  [3, schemaV3Statements],
+  [4, schemaV4Statements],
+  [5, schemaV5Statements],
+  [6, schemaV6Statements],
+  [7, schemaV8Statements],
+  [8, schemaV8Statements],
+  [9, schemaV9Statements],
+] as const)(
+  'upgrades schema %s transactionally and preserves the exact retained record bytes',
+  (version, statements) => {
+    const dir = directory();
+    const path = join(dir, 'provider.sqlite');
+    writeFileSync(path, '', { mode: 0o600 });
+    const old = new DatabaseSync(path);
+    old.exec(statements.join(';\n') + ';');
+    old.exec(
+      `PRAGMA application_id=${applicationId}; PRAGMA user_version=${version}`,
+    );
+    old
+      .prepare('INSERT INTO onboarding_records VALUES(?,?,?)')
+      .run(
+        'userOperationBatches',
+        'batch',
+        '{ "stage": "included", "input": {"account_id":"wallet"}, "configurationHash":"retained" }',
+      );
+    if (version >= 5) {
+      const write = old.prepare('INSERT INTO onboarding_records VALUES(?,?,?)');
+      write.run(
+        'sponsorships',
+        'covered',
+        JSON.stringify({
+          id: 'covered',
+          gasBudgetId: 'budget',
+          termsHash: 'a'.repeat(64),
+          maximumCostWei: '5',
+        }),
+      );
+      write.run(
+        'userOperationExecutions',
+        'covered',
+        JSON.stringify({
+          operationId: 'covered',
+          userOperationHash: '0x' + '1'.repeat(64),
+          observation: {
+            state: 'included',
+            receipt: {
+              blockNumber: '0x10',
+              blockHash: '0x' + 'b'.repeat(64),
+              transactionHash: '0x' + 'c'.repeat(64),
+            },
+          },
+        }),
+      );
+      old
+        .prepare('INSERT INTO funding_checkpoints VALUES(?,?,?,?,?,?,?)')
+        .run(
+          'budget',
+          'userOperationExecutions',
+          'original-token',
+          'branch',
+          '0x20',
+          '0x' + 'd'.repeat(64),
+          0,
+        );
+      old
+        .prepare('INSERT INTO funding_inclusions VALUES(?,?,?,?,?,?,?,?,?)')
+        .run(
+          'userOperationExecutions',
+          'covered',
+          'budget',
+          'branch',
+          'a'.repeat(64),
+          '0x' + '1'.repeat(64),
+          '0x10',
+          '0x' + 'b'.repeat(64),
+          '0x' + 'c'.repeat(64),
+        );
+    }
+    const coverageBefore =
+      version >= 5
+        ? {
+            checkpoints: old.prepare('SELECT * FROM funding_checkpoints').all(),
+            inclusions: old.prepare('SELECT * FROM funding_inclusions').all(),
+          }
+        : undefined;
+    const before = snapshot(old);
+    old.close();
+    expect(() => new StorageConnection({ directory: dir })).toThrow(
+      'wallet_provider_configuration',
+    );
+    const original = DatabaseSync.prototype.exec;
+    const fault = vi
+      .spyOn(DatabaseSync.prototype, 'exec')
+      .mockImplementation(function (this: DatabaseSync, sql: string) {
+        original.call(this, sql);
+        const interruptedStep =
+          version === 9
+            ? settledEvidenceSchema.join(';\n') + ';'
+            : version === 6
+              ? approvalsOperationIndex
+              : version >= 7
+                ? sponsorshipPolicySnapshots
+                : 'UPDATE onboarding_records SET record=record';
+        if (sql === interruptedStep) throw Error('Offline interrupted upgrade');
+      });
+    expect(() => upgradeProviderDatabase(dir)).toThrow(
+      'wallet_provider_configuration',
+    );
+    fault.mockRestore();
+    const retained = new DatabaseSync(path);
+    expect(retained.prepare('PRAGMA user_version').get()!.user_version).toBe(
+      version,
+    );
+    expect(snapshot(retained)).toEqual(before);
+    retained.close();
+    expect(upgradeProviderDatabase(dir)).toEqual({
+      fromVersion: version,
+      toVersion: schemaVersion,
+    });
+    const current = new StorageConnection({ directory: dir });
+    connections.push(current);
+    if (coverageBefore)
+      expect({
+        checkpoints: current.all('SELECT * FROM funding_checkpoints'),
+        inclusions: current.all('SELECT * FROM funding_inclusions'),
+      }).toEqual(coverageBefore);
+    expect(
+      new RecordIndexes(current).ids(
+        'userOperationBatches',
+        '$settlementBatchAccount',
+        'wallet',
+      ),
+    ).toEqual(['batch']);
+    const inspect = new DatabaseSync(path);
+    expect(snapshot(inspect)).toEqual(before);
+    inspect.close();
+  },
+);
+
+it('compacts settled evidence during a schema 9 upgrade on a network scope', async () => {
+  const dir = directory();
+  const path = join(dir, 'provider.sqlite');
+  writeFileSync(path, '', { mode: 0o600 });
+  const previous = new DatabaseSync(path);
+  previous.exec(schemaV9Statements.join(';\n') + ';');
+  previous.exec(
+    `PRAGMA application_id=${applicationId}; PRAGMA user_version=9`,
+  );
+  const id = 'retained-operation';
+  const calldata = '0x' + 'abcd'.repeat(1024);
+  const plan = {
+    operationId: id,
+    operation: { callData: calldata },
+    intent: { calls: [{ data: calldata }] },
+    dispatch: { state: 'accepted' },
+    observation: {
+      state: 'finalized',
+      receipt: { blockNumber: '0x42' },
+      receiptEvidence: 'b'.repeat(64),
+    },
+  };
+  const batch = {
+    id: 'retained-batch',
+    stage: 'complete',
+    operationId: id,
+    input: { account_id: 'wallet', calls: [{ data: calldata }] },
+  };
+  const insert = previous.prepare(
+    'INSERT INTO onboarding_records VALUES(?,?,?)',
+  );
+  insert.run('base:userOperationExecutions', id, JSON.stringify(plan));
+  insert.run('base:userOperationBatches', batch.id, JSON.stringify(batch));
+  previous.close();
+
+  expect(upgradeProviderDatabase(dir)).toEqual({
+    fromVersion: 9,
+    toVersion: schemaVersion,
+  });
+  const current = new StorageConnection({
+    directory: dir,
+    networkScope: 'base',
+  });
+  connections.push(current);
+  expect(
+    current.all(
+      'SELECT collection,id FROM settled_operation_evidence ORDER BY collection',
+    ),
+  ).toEqual([
+    { collection: 'base:userOperationBatches', id: batch.id },
+    { collection: 'base:userOperationExecutions', id },
+  ]);
+  expect(
+    await sqliteOnboardingStore(current, 'base').read!((state) => [
+      state.userOperationExecutions?.[id],
+      state.userOperationBatches?.[batch.id],
+    ]),
+  ).toEqual([plan, batch]);
+  expect(upgradeProviderDatabase(dir)).toEqual({
+    fromVersion: schemaVersion,
+    toVersion: schemaVersion,
+  });
 });

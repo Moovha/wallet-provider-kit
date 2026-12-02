@@ -293,6 +293,10 @@ export default defineConfig({
             link: '/CONTRIBUTING',
           },
           {
+            text: 'Offline soak testing',
+            link: '/docs/soak-testing',
+          },
+          {
             text: 'Writing for readers',
             link: '/docs/public-writing',
           },

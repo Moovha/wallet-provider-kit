@@ -49,8 +49,8 @@ const mutations = [
     name: 'dispatch-revocation',
     file: 'src/providers/attempt-lifecycle.ts',
     before:
-      '    try {\n      await authorize(attempt);\n      if (Date.parse(claim.leaseExpiresAt)',
-    after: '    try {\n      if (Date.parse(claim.leaseExpiresAt)',
+      '    try {\n      await authorize(attempt);\n      authorizationCompleted = true;',
+    after: '    try {\n      authorizationCompleted = true;',
     test: 'test/journaled-provider.test.ts',
     title:
       'rechecks revocation after the journal wait and records a nondispatched failure',

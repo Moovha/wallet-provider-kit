@@ -62,6 +62,7 @@ async function setup(threshold = 2, administration = false, count = 2) {
   );
   let sends = 0;
   let submittedSignature: string | undefined;
+  let observationHead: bigint | undefined;
   f.state.mutate = (method, result, params) => {
     if (method === 'eth_call') {
       if (
@@ -98,6 +99,12 @@ async function setup(threshold = 2, administration = false, count = 2) {
         };
         body.result.timestamp =
           '0x' + Math.floor(Date.now() / 1000).toString(16);
+        if (observationHead !== undefined && rpc.params[0] !== '0x0')
+          body.result.number = ['latest', 'safe', 'finalized'].includes(
+            rpc.params[0],
+          )
+            ? '0x' + observationHead.toString(16)
+            : rpc.params[0];
         return Response.json(body);
       }
       return response;
@@ -202,6 +209,9 @@ async function setup(threshold = 2, administration = false, count = 2) {
     },
     setPolicy: (policy: typeof chainPolicy) => {
       chainPolicy = policy;
+    },
+    setObservationHead: (height: bigint) => {
+      observationHead = height;
     },
     restart: async () => {
       await f.restart();
@@ -748,6 +758,56 @@ it('releases an exposed nonce only after finalized expiry and exhaustive absence
     expect(retained.source.nonceReleased).toBe(true);
     expect(retained.source.status).toBe('denied');
     expect(retained.collection?.expiry?.finalizedBlock).toBe('100');
+    expect(f.state.signs).toBe(0);
+    expect(s.sends).toBe(0);
+  } finally {
+    vi.useRealTimers();
+    await s.app.close();
+  }
+});
+
+it('persists bounded absence progress for an exposed signing collection without a dispatched execution', async () => {
+  const s = await setup();
+  try {
+    const { f } = s;
+    const source = await f.source();
+    await f.service.admit(f.context, source.action_id, f.operation);
+    await f.service.sponsor(f.context, source.action_id);
+    await f.service.prepareSignatureRequest(f.context, source.action_id);
+    const collection = f.db.sponsorship.load(
+      source.action_id,
+    )!.signatureCollection!;
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(Date.parse(collection.action.expires_at) + 1000));
+    s.setObservationHead(10100n);
+    expect(await s.execution.reconcileSigningExpiry(source.action_id)).toBe(
+      false,
+    );
+    expect(
+      f.db.sponsorship.load(source.action_id)?.signatureCollection?.expiryScan,
+    ).toMatchObject({ finalizedBlock: '10100', nextBlock: '3300' });
+    await s.restart();
+    for (const next of ['6500', '9700']) {
+      expect(await s.execution.reconcileSigningExpiry(source.action_id)).toBe(
+        false,
+      );
+      const retained = f.db.sponsorship.load(
+        source.action_id,
+      )?.signatureCollection;
+      expect(retained?.expiryScan).toMatchObject({ nextBlock: next });
+      expect(retained?.expiry).toBeUndefined();
+      expect(
+        await f.db.onboardingStore.transaction(
+          (state) => state.supportedActions![source.action_id].nonceReleased,
+        ),
+      ).not.toBe(true);
+    }
+    expect(await s.execution.reconcileSigningExpiry(source.action_id)).toBe(
+      true,
+    );
+    expect(
+      f.db.sponsorship.load(source.action_id)?.signatureCollection,
+    ).toMatchObject({ expiry: { finalizedBlock: '10100' } });
     expect(f.state.signs).toBe(0);
     expect(s.sends).toBe(0);
   } finally {

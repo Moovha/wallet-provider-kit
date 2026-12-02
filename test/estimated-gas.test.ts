@@ -1,4 +1,7 @@
-import { readUserOperationGasEstimate } from '../src/sponsorship/estimated-gas.js';
+import {
+  PaymasterEstimateFundingError,
+  readUserOperationGasEstimate,
+} from '../src/sponsorship/estimated-gas.js';
 import { it, expect } from 'vitest';
 import {
   applyEstimatedUserOperationGas,
@@ -90,6 +93,21 @@ it('classifies only a correlated execution revert as terminal before dispatch', 
       'read',
     ),
   ).toThrow('wallet_provider_unavailable');
+});
+
+it('recognizes a paymaster funding hint only on a correlated estimate response', () => {
+  const reply = { jsonrpc: '2.0', id: 'read', error: { code: -32508 } };
+  expect(() => readUserOperationGasEstimate(true, reply, 'read')).toThrow(
+    PaymasterEstimateFundingError,
+  );
+  for (const [ok, body] of [
+    [false, reply],
+    [true, { ...reply, id: 'other' }],
+    [true, { ...reply, result: {} }],
+  ] as const)
+    expect(() => readUserOperationGasEstimate(ok, body, 'read')).not.toThrow(
+      PaymasterEstimateFundingError,
+    );
 });
 
 it('accepts rollup pre-verification overhead within the unchanged monetary fee and total gas bounds', () => {

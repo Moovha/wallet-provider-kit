@@ -381,7 +381,7 @@ export async function setupCommand(args: string[]): Promise<boolean> {
   if (args[0] === 'upgrade-storage') {
     upgradeProviderDatabase(resolve(directory, config.storage.directory));
     process.stdout.write(
-      'Storage schema 3 verified. Start only a compatible build with the retained vault and recovery material.\n',
+      `Storage schema ${schemaVersion} verified. Start only a compatible build with the retained vault and recovery material.\n`,
     );
     return true;
   }

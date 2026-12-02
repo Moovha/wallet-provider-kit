@@ -340,12 +340,14 @@ it.each(['0x1', '0xaa36a7'])(
       'chain-type': 'default',
       'block-time': 12000,
       'gas-price-refresh-interval': 0,
+      'max-bundle-interval': 100,
     });
     for (const chain of ['0x14a34', '0x2105'])
       expect(bundlerNetworkProfile(chain)).toEqual({
         'chain-type': 'op-stack',
         'block-time': 2000,
         'gas-price-refresh-interval': 0,
+        'max-bundle-interval': 50,
       });
     expect(() => bundlerNetworkProfile('0x2')).toThrow(
       'Unsupported private bundler chain',
