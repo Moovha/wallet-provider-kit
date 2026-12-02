@@ -693,18 +693,43 @@ export async function evmStack(
         ...(process.platform === 'linux'
           ? ['--add-host', 'host.docker.internal:' + gateway.trim()]
           : []),
-        '--publish',
-        '127.0.0.1::3000',
+        ...(process.platform === 'linux'
+          ? []
+          : ['--publish', '127.0.0.1::3000']),
         '--mount',
         `type=bind,src=${directory},dst=/fixture,readonly`,
         ...command,
       );
     const waitForBundler = async (path = '', authorization?: string) => {
-      const { stdout } = await docker('port', prefix + '-bundler', '3000/tcp');
-      const binding = /^127\.0\.0\.1:([1-9]\d{0,4})$/.exec(stdout.trim());
-      if (!binding || Number(binding[1]) > 65535)
-        throw new SoakFixtureError('Missing offline bundler loopback binding');
-      const origin = 'http://' + binding[0];
+      let origin: string;
+      if (process.platform === 'linux') {
+        // Internal bridges retain host access without publishing a container port.
+        const { stdout } = await docker(
+          'inspect',
+          '--format',
+          `{{with index .NetworkSettings.Networks "${prefix}"}}{{.IPAddress}}{{end}}`,
+          prefix + '-bundler',
+        );
+        const address = stdout.trim();
+        if (
+          !/^\d{1,3}(\.\d{1,3}){3}$/.test(address) ||
+          address.split('.').some((part) => Number(part) > 255)
+        )
+          throw new SoakFixtureError('Missing offline bundler bridge address');
+        origin = 'http://' + address + ':3000';
+      } else {
+        const { stdout } = await docker(
+          'port',
+          prefix + '-bundler',
+          '3000/tcp',
+        );
+        const binding = /^127\.0\.0\.1:([1-9]\d{0,4})$/.exec(stdout.trim());
+        if (!binding || Number(binding[1]) > 65535)
+          throw new SoakFixtureError(
+            'Missing offline bundler loopback binding',
+          );
+        origin = 'http://' + binding[0];
+      }
       await eventually(async () => {
         const response = await fetch(origin + path, {
           method: 'POST',
