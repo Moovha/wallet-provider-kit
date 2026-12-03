@@ -38,7 +38,7 @@ export type WalletAttemptClaim = {
  * claim must atomically bind namespace/provider/attempt and resource identities,
  * reserve the bounded usage, and commit dispatch with a fresh fencing token.
  * Identical callers share one record; mismatched request/resource reuse conflicts.
- * Only one caller may receive dispatch, including after process restart.
+ * Only one caller may hold dispatch, including after process restart.
  * Lease expiry after dispatch is unknown, never permission for another dispatch.
  *
  * complete/fail must fence the token and atomically store a terminal result and
@@ -56,6 +56,15 @@ export interface WalletAttemptJournal {
     request: WalletAttemptRequest,
     leaseToken: string,
     failure: WalletAttemptFailure,
+  ): Promise<void>;
+  /**
+   * Release the current lease after an unavailable authorization check before
+   * invoking the backend. Reclaim only the exact request with a fresh token and
+   * the original reservation. Never release a lease after invoking the backend.
+   */
+  releaseUndispatched?(
+    request: WalletAttemptRequest,
+    leaseToken: string,
   ): Promise<void>;
 }
 

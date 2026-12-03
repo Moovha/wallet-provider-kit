@@ -1,11 +1,23 @@
+import { createRequire } from 'node:module';
+let Redis;
+try {
+  ({ Redis } = createRequire('/app/src/package.json')('ioredis'));
+} catch {
+  ({ Redis } = createRequire(import.meta.url)('ioredis'));
+}
+import {
+  createBundlerStartupGate,
+  hasBundlerRecoveryWork,
+} from './wpk-bundler-startup.mjs';
 import { createBundlerRpc, bundlerNetworkProfile } from './wpk-bundler-rpc.mjs';
 import {
   createBundlerSimulations,
   maximumBundlerUserOperationGas,
   estimateNativeUserOperationGas,
+  NativeEstimateFundingError,
 } from './wpk-bundler-simulations.mjs';
 import { createServer } from 'node:http';
-import { readFile, readdir, writeFile, rename } from 'node:fs/promises';
+import { open, readdir, writeFile, rename } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { timingSafeEqual } from 'node:crypto';
 import { join } from 'node:path';
@@ -14,9 +26,19 @@ const root = process.env.SAFE_WALLET_RUNTIME_DIRECTORY;
 if (!root || !process.env.BUNDLER_REDIS_URL)
   throw Error('Missing private bundler configuration');
 const applications = new Map();
-const failures = new Map();
+const configurations = new Map();
+const admissions = new Map();
+const redis = new Redis(process.env.BUNDLER_REDIS_URL, {
+  maxRetriesPerRequest: 1,
+  commandTimeout: 2000,
+  enableOfflineQueue: false,
+});
+redis.on('error', () => {});
+const startup = createBundlerStartupGate((config) =>
+  hasBundlerRecoveryWork(redis, config),
+);
 const allocatedPorts = new Map();
-let refreshing = false;
+let refreshing;
 let nextPort = 3100;
 const equal = (a, b) => {
   const x = Buffer.from(a ?? ''),
@@ -35,23 +57,22 @@ const server = createServer(async (request, response) => {
   response.setHeader('cache-control', 'no-store');
   try {
     const match = /^\/rpc\/([a-f0-9]{64})$/.exec(request.url ?? '');
-    const app = match && applications.get(match[1]);
+    const applicationId = match?.[1];
+    let app = applications.get(applicationId);
+    const config = app?.config ?? configurations.get(applicationId);
     if (
-      !app ||
+      !config ||
       request.method !== 'POST' ||
-      !equal(
-        request.headers.authorization,
-        'Bearer ' + app.config.authorization,
-      )
+      !equal(request.headers.authorization, 'Bearer ' + config.authorization)
     ) {
       response.writeHead(403).end('{}');
       return;
     }
-    if (app.inFlight >= 32) {
+    if ((admissions.get(applicationId) ?? 0) >= 32) {
       response.writeHead(429).end('{}');
       return;
     }
-    app.inFlight++;
+    admissions.set(applicationId, (admissions.get(applicationId) ?? 0) + 1);
     try {
       let data = '';
       for await (const chunk of request) {
@@ -59,28 +80,28 @@ const server = createServer(async (request, response) => {
         if (Buffer.byteLength(data) > 65536) throw Error();
       }
       const body = JSON.parse(data);
-      if (
-        body.jsonrpc !== '2.0' ||
-        !allowed.has(body.method) ||
-        !Array.isArray(body.params)
-      )
-        throw Error();
-      if (
-        ['eth_sendUserOperation', 'eth_estimateUserOperationGas'].includes(
-          body.method,
-        )
-      ) {
-        const [op, entry] = body.params;
-        if (
-          body.params.length !== 2 ||
-          entry?.toLowerCase() !== app.config.entryPoint.toLowerCase() ||
-          !app.config.accounts.some(
-            (a) => a.toLowerCase() === op?.sender?.toLowerCase(),
-          ) ||
-          op?.paymaster?.toLowerCase() !== app.config.paymaster.toLowerCase()
-        )
-          throw Error();
+      validateRequest(body, config);
+      if (!app) {
+        startup.request(applicationId);
+        await refresh();
+        app = applications.get(applicationId);
+        if (!app) throw Error('Bundler unavailable');
       }
+      if (!app.ready) {
+        app.ready = waitForApplication(app).catch((error) => {
+          app.ready = undefined;
+          throw error;
+        });
+      }
+      await app.ready;
+      if (
+        !equal(
+          request.headers.authorization,
+          'Bearer ' + app.config.authorization,
+        )
+      )
+        throw Error('Bundler unavailable');
+      validateRequest(body, app.config);
       const reply = await fetch('http://127.0.0.1:' + app.port, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -96,19 +117,35 @@ const server = createServer(async (request, response) => {
       ) {
         const result = JSON.parse(payload);
         if (result.result && !result.error) {
-          result.result = await estimateNativeUserOperationGas({
-            operation: body.params[0],
-            estimate: result.result,
-            entryPoint: app.config.entryPoint,
-            request: (method, params) =>
-              app.rpc({ jsonrpc: '2.0', id: body.id, method, params }),
-          });
+          if (result.jsonrpc !== '2.0' || result.id !== body.id) throw Error();
+          try {
+            result.result = await estimateNativeUserOperationGas({
+              operation: body.params[0],
+              estimate: result.result,
+              entryPoint: app.config.entryPoint,
+              executorKey: app.config.executorKey,
+              request: (method, params) =>
+                app.rpc({ jsonrpc: '2.0', id: body.id, method, params }),
+            });
+          } catch (error) {
+            if (!(error instanceof NativeEstimateFundingError)) throw error;
+            response.writeHead(200).end(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: body.id,
+                error: { code: -32508, message: 'Paymaster deposit too low' },
+              }),
+            );
+            return;
+          }
           payload = JSON.stringify(result);
         }
       }
       response.writeHead(reply.status).end(payload);
     } finally {
-      app.inFlight--;
+      const remaining = (admissions.get(applicationId) ?? 1) - 1;
+      if (remaining) admissions.set(applicationId, remaining);
+      else admissions.delete(applicationId);
     }
   } catch {
     response.writeHead(503).end(
@@ -120,6 +157,103 @@ const server = createServer(async (request, response) => {
     );
   }
 });
+function validateRequest(body, config) {
+  if (
+    body.jsonrpc !== '2.0' ||
+    !allowed.has(body.method) ||
+    !Array.isArray(body.params)
+  )
+    throw Error();
+  if (
+    ['eth_sendUserOperation', 'eth_estimateUserOperationGas'].includes(
+      body.method,
+    )
+  ) {
+    const [op, entry] = body.params;
+    if (
+      body.params.length !== 2 ||
+      entry?.toLowerCase() !== config.entryPoint.toLowerCase() ||
+      !config.accounts.has(op?.sender?.toLowerCase()) ||
+      op?.paymaster?.toLowerCase() !== config.paymaster.toLowerCase()
+    )
+      throw Error();
+  }
+}
+async function waitForApplication(app) {
+  const deadline = Date.now() + 5000;
+  while (
+    Date.now() < deadline &&
+    applications.get(app.config.applicationId) === app
+  ) {
+    try {
+      const response = await fetch('http://127.0.0.1:' + app.port, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'eth_supportedEntryPoints',
+          params: [],
+        }),
+        signal: AbortSignal.timeout(1000),
+      });
+      const body = await response.json();
+      if (
+        response.ok &&
+        body.result?.some(
+          (entry) =>
+            entry.toLowerCase() === app.config.entryPoint.toLowerCase(),
+        )
+      )
+        return;
+    } catch {
+      /* The child may still be starting. No upstream probe is sent here. */
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw Error('Bundler unavailable');
+}
+async function readConfiguration(name) {
+  const applicationId = name.slice(0, -5);
+  const file = await open(join(root, name), 'r');
+  try {
+    // Check the open file so an atomic replacement cannot pair new data with old metadata.
+    const { dev, ino, size, ctimeNs, mtimeNs } = await file.stat({
+      bigint: true,
+    });
+    const version = `${dev}:${ino}:${size}:${ctimeNs}:${mtimeNs}`;
+    const cached = configurations.get(applicationId);
+    if (cached?.version === version) return cached;
+
+    const config = JSON.parse(await file.readFile('utf8'));
+    if (
+      config.applicationId !== applicationId ||
+      !/^0x[a-f0-9]{64}$/.test(config.executorKey) ||
+      (config.additionalExecutorKey !== undefined &&
+        (!/^0x[a-f0-9]{64}$/.test(config.additionalExecutorKey) ||
+          config.additionalExecutorKey === config.executorKey)) ||
+      typeof config.authorization !== 'string' ||
+      config.authorization.length < 32 ||
+      !/^0x[0-9a-f]+$/.test(config.chainId) ||
+      !/^0x[0-9a-f]{64}$/.test(config.genesisHash) ||
+      !Array.isArray(config.rpcUrls) ||
+      config.rpcUrls.length > 3 ||
+      !config.rpcUrls.length ||
+      config.rpcUrls.some((u) => !u.startsWith('https://')) ||
+      !Array.isArray(config.accounts)
+    )
+      throw Error();
+    const accounts = new Set();
+    for (const account of config.accounts) {
+      if (typeof account !== 'string' || !/^0x[0-9a-f]{40}$/i.test(account))
+        throw Error();
+      accounts.add(account.toLowerCase());
+    }
+    return { ...config, accounts, version };
+  } finally {
+    await file.close();
+  }
+}
 async function refreshApplications() {
   let names;
   try {
@@ -129,24 +263,9 @@ async function refreshApplications() {
   }
   for (const name of names.filter((n) => /^[a-f0-9]{64}\.json$/.test(n))) {
     try {
-      const config = JSON.parse(await readFile(join(root, name), 'utf8'));
-      if (
-        config.applicationId + '.json' !== name ||
-        !/^[a-f0-9]{64}$/.test(config.applicationId) ||
-        !/^0x[a-f0-9]{64}$/.test(config.executorKey) ||
-        typeof config.authorization !== 'string' ||
-        config.authorization.length < 32 ||
-        !/^0x[0-9a-f]+$/.test(config.chainId) ||
-        !/^0x[0-9a-f]{64}$/.test(config.genesisHash) ||
-        !Array.isArray(config.rpcUrls) ||
-        config.rpcUrls.length > 3 ||
-        !config.rpcUrls.length ||
-        config.rpcUrls.some((u) => !u.startsWith('https://')) ||
-        !Array.isArray(config.accounts) ||
-        config.accounts.length > 10000
-      )
-        throw Error();
-      const previous = applications.get(config.applicationId);
+      const config = await readConfiguration(name);
+      const { applicationId } = config;
+      const previous = applications.get(applicationId);
       if (previous) {
         // Account activation changes only admission, never an executor's nonce owner.
         if (
@@ -157,18 +276,21 @@ async function refreshApplications() {
           previous.config.genesisHash !== config.genesisHash
         )
           throw Error();
-        previous.config = config;
+        const active = {
+          ...config,
+          additionalExecutorKey: previous.config.additionalExecutorKey,
+        };
+        configurations.set(applicationId, active);
+        previous.config = active;
         continue;
       }
-      const failure = failures.get(config.applicationId);
-      if (failure && failure.retryAt > Date.now()) continue;
+      configurations.set(applicationId, config);
+      if (!(await startup.shouldStart(config))) continue;
       if (applications.size >= 32) continue;
       const port = allocatedPorts.get(config.applicationId) ?? nextPort++;
       allocatedPorts.set(config.applicationId, port);
       const simulations = await createBundlerSimulations(config.entryPoint);
-      const rpc = createBundlerRpc(
-        () => applications.get(config.applicationId)?.config ?? config,
-      );
+      const rpc = createBundlerRpc(() => configurations.get(applicationId));
       const proxy = createServer(async (request, response) => {
         try {
           let body = '';
@@ -213,26 +335,23 @@ async function refreshApplications() {
         simulations.verifyProbe(result.result);
       } catch {
         proxy.close();
-        failures.set(config.applicationId, {
-          count: 1,
-          retryAt: Date.now() + 10000,
-        });
+        startup.failed(config);
         continue;
       }
       const path = join('/tmp', 'alto-' + config.applicationId + '.json');
       const alto = {
         entrypoints: config.entryPoint,
         ...simulations.configuration,
-        'executor-private-keys': config.executorKey,
+        'executor-private-keys': config.additionalExecutorKey
+          ? [config.executorKey, config.additionalExecutorKey]
+          : config.executorKey,
         'rpc-url': 'http://127.0.0.1:' + (port + 1000),
         port,
         'safe-mode': false,
         'refilling-wallets': false,
         ...bundlerNetworkProfile(config.chainId),
         'min-bundle-interval': 25,
-        'max-bundle-interval': 100,
         'block-polling-interval': 250,
-        'gas-price-refresh-interval': 2,
         'enable-horizontal-scaling': true,
         'enable-redis-receipt-cache': true,
         'redis-endpoint': process.env.BUNDLER_REDIS_URL,
@@ -254,16 +373,12 @@ async function refreshApplications() {
         ['/app/src/esm/cli/alto.js', 'run', '--config', path],
         { stdio: 'ignore' },
       );
-      const application = { config, port, proxy, child, rpc, inFlight: 0 };
-      applications.set(config.applicationId, application);
+      const application = { config, port, proxy, child, rpc };
+      applications.set(applicationId, application);
+      startup.started(applicationId);
       const failed = () => {
-        applications.delete(config.applicationId);
-        const count = (failures.get(config.applicationId)?.count ?? 0) + 1;
-        failures.set(config.applicationId, {
-          count,
-          retryAt:
-            Date.now() + Math.min(60000, 5000 * 2 ** Math.min(count - 1, 4)),
-        });
+        applications.delete(applicationId);
+        startup.failed(application.config);
         proxy.close();
       };
       child.once('exit', failed);
@@ -273,14 +388,13 @@ async function refreshApplications() {
     }
   }
 }
-async function refresh() {
-  if (refreshing) return;
-  refreshing = true;
-  try {
-    await refreshApplications();
-  } finally {
-    refreshing = false;
+function refresh() {
+  if (!refreshing) {
+    refreshing = refreshApplications().finally(() => {
+      refreshing = undefined;
+    });
   }
+  return refreshing;
 }
 await refresh();
 const timer = setInterval(() => {
@@ -293,6 +407,7 @@ function close() {
     app.child.kill('SIGTERM');
     app.proxy.close();
   }
+  redis.disconnect();
   server.close();
 }
 process.on('SIGTERM', close);

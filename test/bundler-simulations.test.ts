@@ -1,8 +1,10 @@
+import { privateKeyToAddress } from 'viem/accounts';
 import { expect, it } from 'vitest';
 import { maximumSponsorGasLimit } from '../src/execution/defaults.js';
 import {
   maximumBundlerUserOperationGas,
   applyBundlerSimulationOverrides,
+  NativeEstimateFundingError,
 } from '../scripts/bundler-simulations.mjs';
 it('keeps the bundler ceiling aligned with accepted sponsorship configuration', () => {
   expect(maximumBundlerUserOperationGas).toBe(maximumSponsorGasLimit());
@@ -102,7 +104,10 @@ it('bounds unsigned gas against the deployed EntryPoint without signing, broadca
   let calls = 0,
     reorg = false,
     unexpected = false,
-    callGas = '0x30000';
+    fundingFailure = false,
+    callGas = '0x30000',
+    expectedEntry = address,
+    expectedCaller = operation.sender;
   const request = async (
     method: string,
     params: unknown[],
@@ -123,8 +128,9 @@ it('bounds unsigned gas against the deployed EntryPoint without signing, broadca
     }
     expect(method).toBe('eth_call');
     calls++;
-    const tx = params[0] as { to: string; data: string };
-    expect(tx.to).toBe(address);
+    const tx = params[0] as { to: string; data: string; from: string };
+    expect(tx.to).toBe(expectedEntry);
+    expect(tx.from).toBe(expectedCaller);
     expect(params[1]).toBe(block.number);
     expect(params).toHaveLength(2);
     const gas =
@@ -134,11 +140,13 @@ it('bounds unsigned gas against the deployed EntryPoint without signing, broadca
         code: 3,
         data: abi.encodeErrorResult('FailedOp', [
           0,
-          unexpected
-            ? 'AA25 invalid nonce'
-            : gas >= 124000n
-              ? 'AA24 signature error'
-              : 'AA26 over verificationGasLimit',
+          fundingFailure
+            ? 'AA31 paymaster deposit too low'
+            : unexpected
+              ? 'AA25 invalid nonce'
+              : gas >= 124000n
+                ? 'AA24 signature error'
+                : 'AA26 over verificationGasLimit',
         ]),
       },
     };
@@ -155,6 +163,24 @@ it('bounds unsigned gas against the deployed EntryPoint without signing, broadca
   expect(result.callGasLimit).toBe('0x30000');
   expect(calls).toBeLessThanOrEqual(10);
   expect(operation).toEqual(before);
+  expectedEntry = '0x433709009B8330FDa32311DF1C2AFA402eD8D009';
+  const executorKey = ('0x' + '17'.repeat(32)) as `0x${string}`;
+  expectedCaller = privateKeyToAddress(executorKey);
+  expect(expectedCaller).not.toBe(operation.sender);
+  expect(
+    (
+      await estimateNativeUserOperationGas({
+        ...input,
+        entryPoint: expectedEntry,
+        executorKey,
+      })
+    ).callGasLimit,
+  ).toBe('0x30000');
+  await expect(
+    estimateNativeUserOperationGas({ ...input, entryPoint: expectedEntry }),
+  ).rejects.toThrow();
+  expectedEntry = address;
+  expectedCaller = operation.sender;
   callGas = '0x124f80';
   const composed = {
     ...input,
@@ -191,6 +217,12 @@ it('bounds unsigned gas against the deployed EntryPoint without signing, broadca
     'EntryPoint estimate unavailable',
   );
   unexpected = false;
+  fundingFailure = true;
+  await expect(estimateNativeUserOperationGas(input)).rejects.toBeInstanceOf(
+    NativeEstimateFundingError,
+  );
+  expect(operation).toEqual(before);
+  fundingFailure = false;
   await expect(
     estimateNativeUserOperationGas({
       ...input,

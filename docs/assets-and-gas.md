@@ -187,7 +187,10 @@ when an estimate falls below half its target, the provider schedules an
 application-scoped refill check. Duplicate receipt observations are ignored and
 concurrent requests share a check. Reorgs invalidate the estimate and request a
 fresh check. Activity-triggered checks are debounced and limited to one per thirty
-seconds; an admission that needs funds can request an immediate check.
+seconds. An admission waits for an immediate refill only when its verified
+paymaster deposit cannot cover the operation and pending reservations. A low
+working balance or a deposit below its refill target schedules a background
+check when the verified deposit still covers those obligations.
 
 The background refill low-water mark is 50% of the configured target. A refill
 restores the target rather than transferring a small amount after every operation.
@@ -195,7 +198,37 @@ Percentage allocations use the same low-water rule and retain their fee buffer,
 provisioning allowance and protected reserve. Estimates are process-local hints,
 not balances used to approve spending. Balance-funded admission retains its fresh
 fixed-block snapshot, pending-operation reservations, current authority and fee
-limits. If an admission-triggered refill fails, the request fails closed.
+limits. Admission refill planning includes the new operation and every pending
+reservation not covered by the sampled chain balance. It counts an already admitted
+operation once. The required paymaster target can therefore exceed the normal
+idle target even when the current deposit covers the new operation alone.
+Fixed-target installations refill that shortfall from the application's funding
+account within the existing infrastructure allowance. Percentage allocations keep
+their approved split and reserve; an insufficient allocation requires more funding.
+
+The provider operator can set a refill budget in the installation configuration
+using `walletServiceRefillLimits`. Each entry specifies a `network`, the exact
+`applicationId` from application administration, and `maximumCostWei` as a
+positive decimal string. The budget applies to already prepared, balance-funded
+services and includes the principal, fee reservation and pending infrastructure
+transactions. Changes preserve wallet consent and pending wallet authority.
+An optional `executorBalanceWei` sets the working balance per executor for
+fixed-target services. The ceiling still covers the aggregate refill.
+Initial infrastructure setup and wallet deployment use the setup ceiling.
+The application's accepted operation fee and pending-cost limits still apply.
+Verified inclusion releases a gas hold only when its exact receipt block is on
+the same canonical branch as the sampled balance and is no newer than that
+balance. A durable checkpoint retains this coverage across restart. Conflicting
+branch evidence restores holds and rejects stale coverage; unavailable evidence
+retains the reservation. Finality remains an optional confidence level for
+included operations. Unknown dispatch and unproved expiry keep their holds.
+
+After a refill, a fresh chain snapshot and serialized reservation check still decide
+admission. If an admission-triggered refill fails, the request fails closed.
+
+The private batch record retains the first bounded failure code and location as
+well as the latest failure. A later deadline-related simulation rejection does not
+erase the earlier reason admission stalled.
 
 After sending ETH to an application's funding address, an authorized operator can
 run the existing `POST /v1/provider/applications/:applicationId/wallet-services`

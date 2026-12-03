@@ -22,6 +22,7 @@ export interface SponsorshipAdmission {
     calls: import('../execution/approved-calls.js').ApprovedContractCall[];
     scanFromBlock: string;
     expiry?: import('./execution-types.js').UserOperationObservation['expiry'];
+    expiryScan?: import('./execution-types.js').UserOperationObservation['expiryScan'];
     action: import('../domain/signing.js').TypedDataAction;
     policy: import('./owner-policy.js').SafeOwnerPolicy;
     state: 'collecting' | 'cancelled';
@@ -34,7 +35,7 @@ export interface SponsorshipAdmission {
         requestHash: string;
         token: string;
         expiresAt: number;
-        state: 'dispatch' | 'succeeded' | 'unknown';
+        state: 'dispatch' | 'succeeded' | 'unknown' | 'not_dispatched';
         result?: PaymasterStubV07;
       }
     >

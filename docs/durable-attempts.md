@@ -26,6 +26,11 @@ attempt identity. A durable claim prevents duplicate dispatch, and replaying a
 completed result requires a fresh check of current authority. A timeout leaves
 the original payload and uncertainty intact.
 
+If the SQLite journal has a claim and the final authorization check is
+unavailable before the backend is called, the provider releases the claim. An
+identical request can retry with the original budget reservation after current
+authorization is checked again.
+
 For wallet operations, the provider retains the signed operation, hash,
 submission anchor and receipt evidence. Reconciliation checks that exact identity.
 Developers can read the [execution contract](user-operation-execution.md); operators

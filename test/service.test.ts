@@ -384,3 +384,41 @@ it('routes protected wallet services with the selected network and confirmed cos
     ).toBe(404);
   }
 });
+
+it('does not impose a global HTTP quota when omitted, while retaining explicit route protection', async () => {
+  const app = await createServer({
+    documentation: false,
+    authorizationServer: {
+      register(app) {
+        app.get(
+          '/quota-fixture',
+          { config: { rateLimit: { max: 2, timeWindow: '1 minute' } } },
+          async () => ({ ok: true }),
+        );
+      },
+    },
+  });
+  servers.push(app);
+  const replies = await Promise.all(
+    Array.from({ length: 100 }, () => app.inject('/health/live')),
+  );
+  expect(replies.every((reply) => reply.statusCode === 200)).toBe(true);
+  expect((await app.inject('/quota-fixture')).statusCode).toBe(200);
+  expect((await app.inject('/quota-fixture')).statusCode).toBe(200);
+  expect((await app.inject('/quota-fixture')).statusCode).toBe(429);
+  expect((await app.inject('/health/ready')).statusCode).toBe(503);
+});
+it('enforces an explicitly configured global HTTP quota and rejects invalid limits', async () => {
+  const app = await createServer({
+    documentation: false,
+    requestsPerMinute: 2,
+  });
+  servers.push(app);
+  expect((await app.inject('/health/live')).statusCode).toBe(200);
+  expect((await app.inject('/health/live')).statusCode).toBe(200);
+  expect((await app.inject('/health/live')).statusCode).toBe(429);
+  for (const requestsPerMinute of [0, -1, 1.5, 6001, NaN])
+    await expect(
+      createServer({ documentation: false, requestsPerMinute }),
+    ).rejects.toThrow('Invalid request limit');
+});

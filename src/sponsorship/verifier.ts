@@ -55,7 +55,11 @@ export class Safe4337Verifier {
     string,
     { nonce: string; expiresAt: number }
   >();
-  constructor(config: Safe4337Acceptance, request: typeof fetch = fetch) {
+  constructor(
+    config: Safe4337Acceptance,
+    request: typeof fetch = fetch,
+    private readonly headMode: 'shared' | 'fresh' = 'shared',
+  ) {
     try {
       this.config = structuredClone(config);
       const c = this.config;
@@ -98,7 +102,7 @@ export class Safe4337Verifier {
             url,
             request,
             c.rpcVerification === 'single' ? 4 : 1,
-            c.rpcVerification === 'single',
+            c.rpcVerification === 'single' && headMode === 'shared',
             c.rpcVerification === 'single' ? 'endpoint-failover' : 'bounded',
           ),
       );
@@ -259,7 +263,7 @@ export class Safe4337Verifier {
             config.aggregateReads
               ? r.feed('eth_chainId', [])
               : r.call('eth_chainId', []),
-            (config.aggregateReads
+            (config.aggregateReads && this.headMode === 'shared'
               ? r.feed('eth_getBlockByNumber', ['latest', false])
               : r.call('eth_getBlockByNumber', ['latest', false])) as Promise<{
               number: string;

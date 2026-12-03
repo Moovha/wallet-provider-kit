@@ -6,7 +6,10 @@ export interface ApplicationGasAllowance {
   funding?: {
     maximumOperationCostWei: string;
     maximumPendingWei: string;
-    maximumPendingOperations: number;
+    /** Optional explicit host count ceiling, independent of monetary limits. */
+    maximumPendingOperations?: number;
+    /** Retained service-binding compatibility; does not impose a current operation-count ceiling. */
+    legacyPendingOperationLimit?: number;
   };
 }
 
@@ -54,9 +57,12 @@ function allowances(
           BigInt(value.funding.maximumOperationCostWei) === 0n ||
           BigInt(value.funding.maximumOperationCostWei) >
             BigInt(value.funding.maximumPendingWei) ||
-          !Number.isInteger(value.funding.maximumPendingOperations) ||
-          value.funding.maximumPendingOperations < 1 ||
-          value.funding.maximumPendingOperations > 16)) ||
+          (value.funding.maximumPendingOperations !== undefined &&
+            (!Number.isSafeInteger(value.funding.maximumPendingOperations) ||
+              value.funding.maximumPendingOperations < 1)) ||
+          (value.funding.legacyPendingOperationLimit !== undefined &&
+            (!Number.isSafeInteger(value.funding.legacyPendingOperationLimit) ||
+              value.funding.legacyPendingOperationLimit < 1)))) ||
       values.some((other) => Boolean(other.funding) !== Boolean(value.funding))
     )
       throw new WalletProviderError('wallet_provider_configuration');
@@ -97,18 +103,28 @@ export function applicationGasFunding(
     s.funding ? [s.funding] : [],
   );
   if (!values.length) return undefined;
-  return values.reduce((a, b) => ({
-    maximumOperationCostWei:
-      BigInt(a.maximumOperationCostWei) < BigInt(b.maximumOperationCostWei)
-        ? a.maximumOperationCostWei
-        : b.maximumOperationCostWei,
-    maximumPendingWei:
-      BigInt(a.maximumPendingWei) < BigInt(b.maximumPendingWei)
-        ? a.maximumPendingWei
-        : b.maximumPendingWei,
-    maximumPendingOperations: Math.min(
-      a.maximumPendingOperations,
-      b.maximumPendingOperations,
-    ),
-  }));
+  return values
+    .map(({ legacyPendingOperationLimit: _legacy, ...policy }) => policy)
+    .reduce((a, b) => ({
+      maximumOperationCostWei:
+        BigInt(a.maximumOperationCostWei) < BigInt(b.maximumOperationCostWei)
+          ? a.maximumOperationCostWei
+          : b.maximumOperationCostWei,
+      maximumPendingWei:
+        BigInt(a.maximumPendingWei) < BigInt(b.maximumPendingWei)
+          ? a.maximumPendingWei
+          : b.maximumPendingWei,
+      ...([a.maximumPendingOperations, b.maximumPendingOperations].some(
+        (value) => value !== undefined,
+      )
+        ? {
+            maximumPendingOperations: Math.min(
+              ...[
+                a.maximumPendingOperations,
+                b.maximumPendingOperations,
+              ].filter((value): value is number => value !== undefined),
+            ),
+          }
+        : {}),
+    }));
 }

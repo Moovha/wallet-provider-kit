@@ -1,3 +1,4 @@
+import { registerUniswapXOrderRoutes } from '../orders/http.js';
 import { registerOwnerRoutes } from '../sponsorship/owner-http.js';
 import { walletSetupSchema } from './schemas.js';
 import { providerNetwork } from '../networks.js';
@@ -62,12 +63,14 @@ import {
 } from './schemas.js';
 
 export interface ServerOptions {
+  uniswapXOrders?: import('../orders/service.js').UniswapXOrderService;
   networkContexts?: readonly NetworkContext[];
   resolveNetwork?: ResolveNetwork;
   management?: ManagementService;
   managementReady?: () => Promise<boolean>;
   providerOrigin?: string;
   localManagementOrigin?: string;
+  /** Optional per-source HTTP quota. Omit to disable the global quota. */
   requestsPerMinute?: number;
   safeWallet?: import('../sponsorship/safe-wallet.js').SafeWalletRuntime;
   authorizationServer?: {
@@ -114,14 +117,17 @@ export async function createServer(options: ServerOptions = {}) {
   if (options.onClose) app.addHook('onClose', options.onClose);
   const principals = new WeakMap<FastifyRequest, VerifiedPrincipal>();
   await app.register(helmet);
-  const requestLimit = options.requestsPerMinute ?? 60;
+  const requestLimit = options.requestsPerMinute;
   if (
-    !Number.isInteger(requestLimit) ||
-    requestLimit < 1 ||
-    requestLimit > 6000
+    requestLimit !== undefined &&
+    (!Number.isInteger(requestLimit) || requestLimit < 1 || requestLimit > 6000)
   )
     throw new Error('Invalid request limit');
-  await app.register(rateLimit, { max: requestLimit, timeWindow: '1 minute' });
+  await app.register(rateLimit, {
+    global: requestLimit !== undefined,
+    ...(requestLimit === undefined ? {} : { max: requestLimit }),
+    timeWindow: '1 minute',
+  });
   app.addHook('onRoute', (route) => {
     if (route.schema && usesNetworkContext(route.url)) {
       const headers = route.schema.headers as
@@ -230,6 +236,7 @@ export async function createServer(options: ServerOptions = {}) {
           onboarding: !!options.onboarding,
           enrollment: !!options.enrollment,
           walletCalls: !!options.walletCalls,
+          uniswapXOrders: !!options.uniswapXOrders,
           safeWallet: !!options.safeWallet,
           runtimeConfiguration: !!options.runtimeConfiguration,
           wallet:
@@ -888,6 +895,12 @@ export async function createServer(options: ServerOptions = {}) {
     options.onboarding,
     options.authenticate,
     isReady,
+    options.resolveNetwork,
+  );
+  await registerUniswapXOrderRoutes(
+    app,
+    options.uniswapXOrders,
+    options.authenticate,
     options.resolveNetwork,
   );
   await registerWalletCallsRoutes(

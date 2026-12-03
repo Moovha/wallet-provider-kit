@@ -20,8 +20,9 @@ const mutations = [
   {
     name: 'durable-single-dispatch',
     file: 'src/storage/journal.ts',
-    before: 'return claimValue(previous, request);',
-    after: "return { ...claimValue(previous, request), state: 'dispatch' };",
+    before: 'return claimValue(previous, request, signatureProtection);',
+    after:
+      "return { ...claimValue(previous, request, signatureProtection), state: 'dispatch' };",
     test: 'test/sqlite-storage.test.ts',
     title:
       'allows one dispatch across two independent processes and keeps exact large integer reservations',
@@ -48,8 +49,8 @@ const mutations = [
     name: 'dispatch-revocation',
     file: 'src/providers/attempt-lifecycle.ts',
     before:
-      '    try {\n      await authorize(attempt);\n      if (Date.parse(claim.leaseExpiresAt)',
-    after: '    try {\n      if (Date.parse(claim.leaseExpiresAt)',
+      '    try {\n      await authorize(attempt);\n      authorizationCompleted = true;',
+    after: '    try {\n      authorizationCompleted = true;',
     test: 'test/journaled-provider.test.ts',
     title:
       'rechecks revocation after the journal wait and records a nondispatched failure',
