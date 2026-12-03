@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Scope Safe transaction nonce conflicts to the chain and EntryPoint contract.
+  Retain legacy signing-domain evidence and duplicate protection across upgrades
+  and restarts without rewriting historical transactions.
 - Use EntryPoint 0.9 for mainnet Safe execution, with EIP-712 operation hashes,
   pinned bundler simulations and an EOA caller for native validation estimates.
 - Add an operator-authorized atomic Safe module transition that preserves wallet

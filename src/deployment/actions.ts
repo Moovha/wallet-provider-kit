@@ -40,6 +40,10 @@ import type {
 } from '../domain/principal.js';
 import type { TypedDataAction } from '../domain/signing.js';
 import { WalletProviderError } from '../domain/signing.js';
+import {
+  normalizeUserOperationDomainV07,
+  type UserOperationDomainV07,
+} from '../sponsorship/user-operation.js';
 import { deny, fingerprint, invalid, uuid } from '../onboarding/policy.js';
 import type { OnboardingService } from '../onboarding/service.js';
 import type {
@@ -49,6 +53,7 @@ import type {
 } from '../storage/index.js';
 export interface ApprovedCallsRecord {
   nonceDomain?: 'safe-4337-v07';
+  executionDomain?: UserOperationDomainV07;
   runtimePolicy?: RuntimePolicySnapshot;
   intent?: import('../execution/approved-calls.js').ApprovedCallIntent;
   nonceReleased?: boolean;
@@ -515,9 +520,14 @@ export class SupportedActions {
       principal?: VerifiedPrincipal,
     ) => Promise<string>,
     requestedExpiresAt?: string,
+    executionDomain?: UserOperationDomainV07,
   ) {
     const context = structuredClone(inputContext);
     input = structuredClone(input);
+    const domain = executionDomain
+      ? normalizeUserOperationDomainV07(executionDomain)
+      : undefined;
+    if (domain && domain.chainId !== this.network.hex) deny();
     if (
       !context.principal.scopes.includes('wallet:actions') ||
       !uuid.test(context.idempotencyKey) ||
@@ -562,7 +572,10 @@ export class SupportedActions {
         !getRecord(state, 'supportedActions', entry.id)
       )
         throw new WalletProviderError('wallet_attempt_conflict');
-      return getRecord(state, 'supportedActions', entry.id);
+      const previous = getRecord(state, 'supportedActions', entry.id)!;
+      if (domain && this.differentExecutionDomain(previous, domain))
+        throw new WalletProviderError('wallet_attempt_conflict');
+      return previous;
     });
     const expiresAt =
       requestedExpiresAt ?? this.queueExpiry(authority.validity);
@@ -599,7 +612,10 @@ export class SupportedActions {
           !getRecord(state, 'supportedActions', entry.id)
         )
           deny();
-        return getRecord(state, 'supportedActions', entry.id);
+        const previous = getRecord(state, 'supportedActions', entry.id)!;
+        if (domain && this.differentExecutionDomain(previous, domain))
+          throw new WalletProviderError('wallet_attempt_conflict');
+        return previous;
       }
 
       // Expired actions release a nonce only when the same transaction proves no signing admission ever existed.
@@ -617,6 +633,9 @@ export class SupportedActions {
           record.intent.nonce !== intent.nonce
         )
           continue;
+        // EntryPoint contracts keep independent nonce counters for the same wallet.
+        // Unknown legacy domains retain the existing conservative conflict check.
+        if (domain && this.differentExecutionDomain(record, domain)) continue;
         const sponsorship = getRecord(
           state,
           'sponsorships',
@@ -649,6 +668,7 @@ export class SupportedActions {
       );
       const created: ApprovedCallsRecord = {
         nonceDomain: 'safe-4337-v07' as const,
+        ...(domain ? { executionDomain: domain } : {}),
         intent,
         ...(authority.snapshot ? { runtimePolicy: authority.snapshot } : {}),
         revision: this.revision,
@@ -731,6 +751,29 @@ export class SupportedActions {
       latest.status = 'authorized';
     });
     return this.read(context.principal, record.approval.action.action_id);
+  }
+  private differentExecutionDomain(
+    record: ApprovedCallsRecord,
+    current: UserOperationDomainV07,
+  ): boolean {
+    const retained = this.database.sponsorship.load(
+      record.approval.action.action_id,
+    )?.preparation.domain;
+    const domain = record.executionDomain ?? retained;
+    if (!domain) return false;
+    const normalized = normalizeUserOperationDomainV07(domain);
+    if (
+      retained &&
+      record.executionDomain &&
+      (normalized.chainId !== retained.chainId ||
+        normalized.entryPoint.toLowerCase() !==
+          retained.entryPoint.toLowerCase())
+    )
+      deny();
+    return (
+      normalized.chainId !== current.chainId ||
+      normalized.entryPoint.toLowerCase() !== current.entryPoint.toLowerCase()
+    );
   }
   private receipt(record: ApprovedCallsRecord) {
     const action = record.approval.action;

@@ -182,6 +182,7 @@ export class Safe4337SigningService {
       input,
       async () => BigInt(operation.nonce).toString(),
       expiresAt,
+      this.config.acceptance.domain,
     );
     return this.admit(context, source.action_id, operation);
   }
@@ -483,6 +484,16 @@ export class Safe4337SigningService {
       throw new WalletProviderError('wallet_provider_input');
     const source = await this.source(context, id),
       previous = this.database.sponsorship.load(id);
+    if (
+      source.executionDomain &&
+      (source.executionDomain.chainId !==
+        this.config.acceptance.domain.chainId ||
+        source.executionDomain.entryPoint.toLowerCase() !==
+          this.config.acceptance.domain.entryPoint.toLowerCase() ||
+        source.executionDomain.entryPointVersion !==
+          this.config.acceptance.domain.entryPointVersion)
+    )
+      deny();
     if (previous) {
       if (
         fingerprint(previous.preparation.operation) !== fingerprint(operation)
