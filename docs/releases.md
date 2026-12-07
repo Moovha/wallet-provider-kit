@@ -25,9 +25,9 @@ Access-mode changes require explicit compatibility review. Standard templates se
 4. Create the ignored `artifacts` directory and generate an inventory:
    `npm run sbom --silent > artifacts/sbom.cdx.json`. Review the CycloneDX inventory
    and advisory results. CI uploads an SBOM and package candidate for the exact run.
-5. Update changelog/version/support notes, obtain required review and tag the
-   exact tested commit. Financial activation requires independent security review.
-   Retain results and unresolved limitations in the PR/release records.
+5. Update changelog/version/support notes and tag the exact tested commit.
+   Retain compatibility findings, check results and unresolved limitations in the
+   PR/release records.
 
 Use the [branch workflow](branch-workflow.md) and required checks for integration.
 A candidate, commit, tag or passing mock is not provider certification or deployment
