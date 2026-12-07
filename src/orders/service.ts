@@ -55,14 +55,19 @@ import {
 import type { SafeWalletAccount } from '../sponsorship/safe-wallet.js';
 import { RpcReader } from '../execution/chain.js';
 import { createJournaledWalletProvider } from '../providers/journaled.js';
+import { baseDutchV3Reactor, uniswapXPermit2 } from './uniswapx-v3.js';
 import {
-  reviewUniswapXV3Order,
-  validateUniswapXOrderPolicy,
-  type UniswapXOrderPolicy,
-  type UniswapXOrderReview,
-  baseDutchV3Reactor,
-  uniswapXPermit2,
-} from './uniswapx-v3.js';
+  reviewOrder,
+  validateOrderPolicy,
+  type OrderPolicy,
+  type OrderReview,
+} from './protocol.js';
+import {
+  installedProtocol,
+  recoveryOrderProtocol,
+  type ApplicationOrderReview,
+  type InstalledOrderProtocol,
+} from './application-protocol.js';
 import {
   assessSolverTwap,
   type SolverTwapPolicy,
@@ -123,10 +128,10 @@ export interface UniswapXOrderRecord {
     grantId: string;
     walletHash: string;
     policyRevision: string;
-    policy: UniswapXOrderPolicy;
+    policy: OrderPolicy;
     quote: Record<string, unknown>;
     requestHash: string;
-    review: UniswapXOrderReview;
+    review: OrderReview;
     approval: FinancialApproval;
     startBlock: number;
     priceProof:
@@ -159,7 +164,7 @@ export interface UniswapXOrderRecord {
     | 'unexpected_effect';
 }
 export interface UniswapXServiceOptions {
-  policy: UniswapXOrderPolicy;
+  policy: OrderPolicy;
   module: PinnedContract;
   genesisHash: string;
   authorityRevision: string;
@@ -167,12 +172,21 @@ export interface UniswapXServiceOptions {
   active: () => boolean;
   fetch?: typeof fetch;
   pricePolicyAdapter?: OrderPricePolicyAdapter;
+  /** Private execution backend; not an application-selected URL or a signature response. */
+  orderProtocol?: InstalledOrderProtocol;
+  recoveryProtocols?: InstalledOrderProtocol[];
+  settleOrder?: (input: {
+    applicationId: string;
+    orderId: string;
+    data: string;
+    beforeEffect: () => Promise<void>;
+  }) => Promise<void>;
 }
 /** Owns exact-order signing and durable dispatch. Recovering a process never
  * grants another signature or a replacement order. Existing wallet grants do
  * not include the separate orders:authorize permission. */
 export class UniswapXOrderService {
-  private readonly policy: UniswapXOrderPolicy;
+  private readonly policy: OrderPolicy;
   private readonly policyRevision: string;
   private readonly transport: UniswapXTransport;
   private readonly financial: ReturnType<
@@ -190,7 +204,13 @@ export class UniswapXOrderService {
     private readonly cipher: ApplicationCredentialCipher,
     private readonly options: UniswapXServiceOptions,
   ) {
-    validateUniswapXOrderPolicy(options.policy);
+    validateOrderPolicy(options.policy);
+    if (
+      options.policy.profile === 'application-order-v1' &&
+      (!options.settleOrder || !options.orderProtocol)
+    ) {
+      throw new WalletProviderError('wallet_provider_configuration');
+    }
     if (
       options.pricePolicyAdapter &&
       options.pricePolicyAdapter.validate(
@@ -201,6 +221,8 @@ export class UniswapXOrderService {
       throw new WalletProviderError('wallet_provider_configuration');
     this.policy = structuredClone(options.policy);
     this.policyRevision = fingerprint(['uniswapx-v3-order-v1', this.policy]);
+    if (this.policy.profile === 'application-order-v1')
+      installedProtocol(this.policy, options.orderProtocol);
     if (!/^[\x21-\x7e]{16,512}$/.test(options.apiKey()))
       throw new WalletProviderError('wallet_provider_configuration');
     this.transport = new UniswapXTransport(options.apiKey, options.fetch);
@@ -350,7 +372,7 @@ export class UniswapXOrderService {
   private async verify(
     principal: VerifiedPrincipal,
     accountId: string,
-    review: UniswapXOrderReview,
+    review: OrderReview,
   ) {
     const wallet = await this.current(
       principal,
@@ -377,7 +399,7 @@ export class UniswapXOrderService {
       number: Number(BigInt(raw.number)),
       timestamp: Number(BigInt(raw.timestamp)),
     };
-    const block = { blockHash: snapshot.hash, requireCanonical: true };
+    const block = { blockHash: snapshot.hash, requireCanonical: true as const };
     const route =
       this.policy.routes.find(
         (route) =>
@@ -470,6 +492,38 @@ export class UniswapXOrderService {
       (nonce[0] & (1n << (BigInt(review.nonce) & 255n))) !== 0n
     )
       deny();
+    if (this.policy.profile === 'application-order-v1') {
+      if (review.profile !== 'application-order-v1') deny();
+      const protocol = installedProtocol(
+        this.policy,
+        this.options.orderProtocol,
+      );
+      await Promise.all([
+        this.pin(reader, this.policy.settlement.target, block),
+        ...this.policy.settlement.pins.map((p) => this.pin(reader, p, block)),
+      ]);
+      await protocol.verifyState({
+        rpc: {
+          call: (method, params) => {
+            const allowed = (
+              [
+                'eth_call',
+                'eth_getCode',
+                'eth_getStorageAt',
+                'eth_getBlockByNumber',
+                'eth_chainId',
+              ] as const
+            ).find((candidate) => candidate === method);
+            if (!allowed) deny();
+            return reader.call(allowed, params);
+          },
+        },
+        policy: structuredClone(this.policy),
+        review: structuredClone(review),
+        block,
+        pin: (contract) => this.pin(reader, contract, block),
+      });
+    }
     const price =
       this.policy.pricePolicy.profile === 'solver-twap-benchmark-v1'
         ? await assessSolverTwap(
@@ -552,12 +606,13 @@ export class UniswapXOrderService {
             record.plan.owner !== grant.owner ||
             record.plan.walletHash !== walletAuthorityHash(wallet) ||
             fingerprint(
-              reviewUniswapXV3Order(
-                String(record.plan.quote.encodedOrder),
+              reviewOrder(
+                record.plan.quote,
                 wallet.binding.address,
                 this.policy,
                 undefined,
                 record.plan.review.recipient,
+                this.options.orderProtocol,
               ),
             ) !== fingerprint(record.plan.review) ||
             record.plan.review.safeMessageDigest !==
@@ -652,12 +707,13 @@ export class UniswapXOrderService {
       await this.dispatch(record.plan.id);
       return this.read(context.principal, accountId, record.plan.id, true);
     }
-    const review = reviewUniswapXV3Order(
-      String(quote.encodedOrder),
+    const review = reviewOrder(
+      quote,
       wallet.binding.address,
       this.policy,
       undefined,
       recipient,
+      this.options.orderProtocol,
     );
     if (quote.orderId !== review.witnessHash)
       throw new WalletProviderError('wallet_provider_input');
@@ -865,12 +921,13 @@ export class UniswapXOrderService {
       return;
     if (
       fingerprint(
-        reviewUniswapXV3Order(
-          String(record.plan.quote.encodedOrder),
+        reviewOrder(
+          record.plan.quote,
           record.plan.review.swapper,
           this.policy,
           undefined,
           record.plan.review.recipient,
+          this.options.orderProtocol,
         ),
       ) !== fingerprint(record.plan.review)
     )
@@ -917,11 +974,71 @@ export class UniswapXOrderService {
     );
     if (!canDispatch) return;
     try {
-      await this.transport.post(
-        record.plan.quote,
-        signature,
-        record.plan.review.witnessHash,
-      );
+      if (record.plan.review.profile === 'application-order-v1') {
+        if (
+          !this.options.settleOrder ||
+          record.plan.policy.profile !== 'application-order-v1'
+        )
+          deny();
+        const prepared = installedProtocol(
+          record.plan.policy,
+          this.options.orderProtocol,
+        ).settlement({
+          policy: structuredClone(record.plan.policy),
+          quote: structuredClone(record.plan.quote),
+          review: structuredClone(record.plan.review),
+          signature,
+        });
+        if (
+          !/^0x(?:[a-fA-F0-9]{2})+$/.test(prepared.data) ||
+          prepared.data.length > 131074
+        )
+          deny();
+        await this.options.settleOrder({
+          applicationId: record.plan.applicationId,
+          orderId: record.plan.id,
+          data: prepared.data,
+          beforeEffect: async () => {
+            if (
+              fingerprint(
+                reviewOrder(
+                  record.plan.quote,
+                  record.plan.review.swapper,
+                  this.policy,
+                  undefined,
+                  record.plan.review.recipient,
+                  this.options.orderProtocol,
+                ),
+              ) !== fingerprint(record.plan.review)
+            )
+              deny();
+            await this.current(
+              record.plan.context.principal,
+              record.plan.accountId,
+              (_state, grant, wallet) => {
+                if (
+                  grant.id !== record.plan.grantId ||
+                  walletAuthorityHash(wallet) !== record.plan.walletHash
+                )
+                  deny();
+              },
+            );
+            const current = await this.verify(
+              record.plan.context.principal,
+              record.plan.accountId,
+              record.plan.review,
+            );
+            if (current.allowance < BigInt(record.plan.review.amountInUnits))
+              deny();
+          },
+        });
+      } else {
+        await this.transport.post(
+          record.plan.quote,
+          signature,
+          record.plan.review.witnessHash,
+        );
+      }
       await this.onboarding.store.transaction((state) => {
         const saved = getRecord(state, 'uniswapXOrders', id);
         if (saved.state === 'unknown') {
@@ -953,11 +1070,20 @@ export class UniswapXOrderService {
           throw new Error();
         }
       }
+      const recoveryProtocol =
+        record.plan.policy.profile === 'application-order-v1'
+          ? recoveryOrderProtocol(
+              record.plan.policy,
+              this.options.orderProtocol,
+              this.options.recoveryProtocols,
+            )
+          : undefined;
       const proof = await recoverUniswapXFill(
         reader,
         record.plan.review,
         record.plan.startBlock,
         this.options.genesisHash,
+        recoveryProtocol,
       );
       let chainFinalized = false;
       try {
@@ -1007,6 +1133,14 @@ export class UniswapXOrderService {
         await Promise.all([
           this.pin(reader, route.tokenIn, block),
           this.pin(reader, route.tokenOut, block),
+          ...(record.plan.policy.profile === 'application-order-v1'
+            ? [
+                this.pin(reader, record.plan.policy.settlement.target, block),
+                ...record.plan.policy.settlement.pins.map((p) =>
+                  this.pin(reader, p, block),
+                ),
+              ]
+            : []),
           this.pin(
             reader,
             {

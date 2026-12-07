@@ -962,7 +962,7 @@ export declare class OnboardingService {
   readonly runtimeContracts: boolean;
   readonly safeOnlyWallet: boolean;
   readonly orderPolicy?:
-    import('../orders/uniswapx-v3.js').UniswapXOrderPolicy | undefined;
+    import('../orders/protocol.js').OrderPolicy | undefined;
   readonly policy: import('./types.js').ResolvedPolicy;
   readonly installationPolicyRevision: string;
   constructor(
@@ -990,8 +990,7 @@ export declare class OnboardingService {
       ): import('./types.js').ApplicationPolicy;
     },
     consentNetwork?: import('../networks.js').ProviderNetwork,
-    orderPolicy?:
-      import('../orders/uniswapx-v3.js').UniswapXOrderPolicy | undefined,
+    orderPolicy?: import('../orders/protocol.js').OrderPolicy | undefined,
   );
   applicationAccessPolicy(
     principal: VerifiedPrincipal,
@@ -1017,7 +1016,7 @@ export declare class OnboardingService {
         max_access_days: number;
         order_policy_revision?: string | undefined;
         order_authorization?:
-          import('../orders/uniswapx-v3.js').UniswapXOrderPolicy | undefined;
+          import('../orders/application-protocol.js').OrderPolicy | undefined;
         action_policy_revision?: string | undefined;
         flow: 'application' | 'hosted';
         managed_renewal_available: boolean;
@@ -1028,7 +1027,7 @@ export declare class OnboardingService {
         runtime_contract_terms: import('../runtime-configuration/authority.js').RuntimePolicySnapshot;
         order_policy_revision?: string | undefined;
         order_authorization?:
-          import('../orders/uniswapx-v3.js').UniswapXOrderPolicy | undefined;
+          import('../orders/application-protocol.js').OrderPolicy | undefined;
         action_policy_revision: string | undefined;
         wallet_sharing?:
           | {
@@ -1226,7 +1225,7 @@ export declare class OnboardingService {
     max_access_days: number;
     order_policy_revision?: string | undefined;
     order_authorization?:
-      import('../orders/uniswapx-v3.js').UniswapXOrderPolicy | undefined;
+      import('../orders/application-protocol.js').OrderPolicy | undefined;
     action_policy_revision?: string | undefined;
     flow: 'application' | 'hosted';
     managed_renewal_available: boolean;
@@ -2664,6 +2663,9 @@ export declare function upgradeProviderDatabase(directory: string): {
 Import from `@moovha/wallet-provider-kit/deployment`. [Integration guide](setup.md).
 
 - [AdapterInput](#adapterinput)
+- [ApplicationOrderPolicy](#applicationorderpolicy)
+- [ApplicationOrderProtocol](#applicationorderprotocol)
+- [ApplicationOrderReview](#applicationorderreview)
 - [ApprovedCallInput](#approvedcallinput)
 - [ApprovedCallIntent](#approvedcallintent)
 - [approvedCallPayload](#approvedcallpayload)
@@ -2680,6 +2682,8 @@ Import from `@moovha/wallet-provider-kit/deployment`. [Integration guide](setup.
 - [createWalletCallsProvider](#createwalletcallsprovider)
 - [defaultSafeProvisioning](#defaultsafeprovisioning)
 - [inspectSafeRecovery](#inspectsaferecovery)
+- [InstalledOrderProtocol](#installedorderprotocol)
+- [loadApplicationOrderProtocol](#loadapplicationorderprotocol)
 - [loadProviderConfiguration](#loadproviderconfiguration)
 - [networkConfigurations](#networkconfigurations)
 - [OperationAdapters](#operationadapters)
@@ -2730,6 +2734,88 @@ export type AdapterInput =
       recipient: string;
       amount: string;
     };
+```
+
+### ApplicationOrderPolicy
+
+[Source declaration](https://github.com/Moovha/wallet-provider-kit/blob/main/src/orders/application-protocol.ts).
+
+```ts
+/** Host configuration for one reviewed application module, never selected by a request. */
+export interface ApplicationOrderPolicy {
+  profile: 'application-order-v1';
+  adapter: {
+    profile: string;
+    sha256: string;
+  };
+  reactorCodeHash: string;
+  maximumValiditySeconds: number;
+  pricePolicy: UniswapXOrderPolicy['pricePolicy'];
+  routes: UniswapXOrderPolicy['routes'];
+  rules: Record<string, unknown>;
+  settlement: {
+    target: PinnedContract;
+    pins: PinnedContract[];
+    maximumCostWei: string;
+  };
+}
+```
+
+### ApplicationOrderProtocol
+
+[Source declaration](https://github.com/Moovha/wallet-provider-kit/blob/main/src/orders/application-protocol.ts).
+
+```ts
+/** Trusted validation code. The host supplies no signer, credentials, grants or submission interface. */
+export interface ApplicationOrderProtocol {
+  version: 1;
+  profile: string;
+  validate(policy: ApplicationOrderPolicy): boolean;
+  review(input: {
+    quote: Record<string, unknown>;
+    safe: string;
+    policy: ApplicationOrderPolicy;
+    now: number;
+    recipient?: string;
+  }): ApplicationOrderReview;
+  verifyState(input: {
+    policy: ApplicationOrderPolicy;
+    review: ApplicationOrderReview;
+    rpc: OrderRpc;
+    block: {
+      blockHash: string;
+      requireCanonical: true;
+    };
+    pin: (contract: PinnedContract) => Promise<void>;
+  }): Promise<void>;
+  settlement(input: {
+    policy: ApplicationOrderPolicy;
+    quote: Record<string, unknown>;
+    review: ApplicationOrderReview;
+    signature: string;
+  }): {
+    data: string;
+  };
+  verifyReceipt(input: {
+    review: ApplicationOrderReview;
+    receipt: ApplicationOrderReceipt;
+  }): Omit<OrderFillProof, 'safeBlockHash'> | null;
+}
+```
+
+### ApplicationOrderReview
+
+[Source declaration](https://github.com/Moovha/wallet-provider-kit/blob/main/src/orders/application-protocol.ts).
+
+```ts
+export interface ApplicationOrderReview extends Omit<
+  UniswapXOrderReview,
+  'profile' | 'fee'
+> {
+  profile: 'application-order-v1';
+  fee: Record<string, unknown>;
+  details: Record<string, unknown>;
+}
 ```
 
 ### ApprovedCallInput
@@ -3040,6 +3126,34 @@ export declare function inspectSafeRecovery(
 }>;
 ```
 
+### InstalledOrderProtocol
+
+[Source declaration](https://github.com/Moovha/wallet-provider-kit/blob/main/src/orders/application-protocol.ts).
+
+```ts
+export interface InstalledOrderProtocol {
+  sha256: string;
+  protocol: ApplicationOrderProtocol;
+}
+```
+
+### loadApplicationOrderProtocol
+
+[Source declaration](https://github.com/Moovha/wallet-provider-kit/blob/main/src/orders/application-protocol.ts).
+
+```ts
+/** Load a bounded module by its reviewed bytes. Installed modules run as trusted host code, not in a sandbox. */
+export declare function loadApplicationOrderProtocol(
+  reference:
+    | {
+        path: string;
+        sha256: string;
+      }
+    | undefined,
+  directory: string,
+): Promise<InstalledOrderProtocol | undefined>;
+```
+
 ### loadProviderConfiguration
 
 [Source declaration](https://github.com/Moovha/wallet-provider-kit/blob/main/src/deployment/config.ts).
@@ -3110,13 +3224,10 @@ export interface OrderPriceAssessment {
 /** Trusted host code, selected by the operator, never by an application request. */
 export interface OrderPricePolicyAdapter {
   version: 1;
-  validate(
-    policy: SolverPricePolicy,
-    routes: UniswapXOrderPolicy['routes'],
-  ): boolean;
+  validate(policy: SolverPricePolicy, routes: OrderPolicy['routes']): boolean;
   assess(input: {
     policy: SolverPricePolicy;
-    review: UniswapXOrderReview;
+    review: OrderReview;
     signal: AbortSignal;
   }): Promise<OrderPriceAssessment>;
 }
@@ -3166,8 +3277,16 @@ export interface ProviderConfiguration {
   }[];
   uniswapXOrders?: {
     enabled: boolean;
-    policy: import('../orders/uniswapx-v3.js').UniswapXOrderPolicy;
+    policy: import('../orders/protocol.js').OrderPolicy;
     apiKey: SecretReference;
+    protocolAdapter?: {
+      path: string;
+      sha256: string;
+    };
+    recoveryProtocolAdapters?: {
+      path: string;
+      sha256: string;
+    }[];
     pricePolicyAdapter?: {
       path: string;
       sha256: string;

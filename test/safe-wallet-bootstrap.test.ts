@@ -1771,3 +1771,93 @@ it('parks a cached wallet after it drains and wakes it after durable admission',
     await t.runtime.close();
   }
 });
+
+async function orderSettlementFixture(
+  receiptStatus = '0x1',
+  maximum = '100000000',
+) {
+  const t = await bootstrap('100000000', 0, 0, receiptStatus, true);
+  await t.runtime.prepareFundingAddress(t.f.operatorContext, t.applicationId);
+  const target = {
+    address: Wallet.createRandom().address,
+    codeHash: t.config.safeWallet!.module.codeHash,
+  };
+  t.config.uniswapXOrders = {
+    enabled: true,
+    apiKey: { env: 'OFFLINE_ORDER_KEY' },
+    policy: {
+      profile: 'application-order-v1',
+      adapter: { profile: 'fixture-protocol-v1', sha256: '11'.repeat(32) },
+      reactorCodeHash: target.codeHash,
+      maximumValiditySeconds: 120,
+      pricePolicy: { profile: 'fixture-price-v1' },
+      routes: [],
+      rules: {},
+      settlement: { target, pins: [], maximumCostWei: maximum },
+    },
+  };
+  const input = {
+    applicationId: t.applicationId,
+    orderId: randomUUID(),
+    data: '0x1234',
+    beforeEffect: vi.fn(async () => {}),
+  };
+  return { t, input, target };
+}
+it('journals an application settlement under the shared funding nonce and fixed host destination', async () => {
+  const { t, input, target } = await orderSettlementFixture();
+  const pending = t.runtime.executeOrderSettlement(input);
+  void pending.catch(() => undefined);
+  await t.didDispatch;
+  t.include();
+  await pending;
+  expect(t.submitted).toHaveLength(1);
+  expect(t.submitted[0].to?.toLowerCase()).toBe(target.address.toLowerCase());
+  expect(t.submitted[0].data).toBe(input.data);
+  expect(t.submitted[0].value).toBe(0n);
+  expect(input.beforeEffect.mock.calls.length).toBeGreaterThanOrEqual(3);
+  expect((await t.stored())!.transactions[0]).toMatchObject({
+    purpose: 'order-settlement-' + input.orderId,
+    nonce: 0,
+    included: true,
+    settled: true,
+  });
+  await t.createRuntime().executeOrderSettlement(input);
+  expect(t.broadcasts).toBe(1);
+});
+it('denies application settlement above its host cost ceiling before gas signing', async () => {
+  const { t, input } = await orderSettlementFixture('0x1', '1');
+  await expect(t.runtime.executeOrderSettlement(input)).rejects.toMatchObject({
+    code: 'wallet_authorization_denied',
+  });
+  expect(t.broadcasts).toBe(0);
+  expect((await t.stored())!.transactions).toHaveLength(0);
+});
+it('accounts for a canonically reverted settlement gas nonce without reporting trade success', async () => {
+  const { t, input } = await orderSettlementFixture('0x0');
+  const pending = t.runtime.executeOrderSettlement(input);
+  void pending.catch(() => undefined);
+  await t.didDispatch;
+  t.include();
+  await expect(pending).rejects.toMatchObject({
+    code: 'wallet_provider_rejected',
+  });
+  expect((await t.stored())!.transactions[0]).toMatchObject({
+    included: true,
+    settled: true,
+    reverted: true,
+  });
+  await expect(
+    t.createRuntime().executeOrderSettlement(input),
+  ).rejects.toMatchObject({ code: 'wallet_provider_rejected' });
+  expect(t.broadcasts).toBe(1);
+});
+it('checks current application authority before settlement gas effects', async () => {
+  const { t, input } = await orderSettlementFixture();
+  input.beforeEffect.mockRejectedValue(new Error('offline authority revoked'));
+  await expect(t.runtime.executeOrderSettlement(input)).rejects.toThrow(
+    'offline authority revoked',
+  );
+  expect(t.broadcasts).toBe(0);
+  expect((await t.stored())!.transactions).toHaveLength(0);
+});

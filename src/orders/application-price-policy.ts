@@ -4,10 +4,7 @@ import { constants } from 'node:fs';
 import { resolve } from 'node:path';
 import { WalletProviderError } from '../domain/signing.js';
 import type { SolverPricePolicy } from './price-policy.js';
-import type {
-  UniswapXOrderPolicy,
-  UniswapXOrderReview,
-} from './uniswapx-v3.js';
+import type { OrderPolicy, OrderReview } from './protocol.js';
 
 export interface OrderPriceAssessment {
   minimumRequiredOutUnits: string;
@@ -18,13 +15,10 @@ export interface OrderPriceAssessment {
 /** Trusted host code, selected by the operator, never by an application request. */
 export interface OrderPricePolicyAdapter {
   version: 1;
-  validate(
-    policy: SolverPricePolicy,
-    routes: UniswapXOrderPolicy['routes'],
-  ): boolean;
+  validate(policy: SolverPricePolicy, routes: OrderPolicy['routes']): boolean;
   assess(input: {
     policy: SolverPricePolicy;
-    review: UniswapXOrderReview;
+    review: OrderReview;
     signal: AbortSignal;
   }): Promise<OrderPriceAssessment>;
 }
@@ -32,7 +26,7 @@ export interface OrderPricePolicyAdapter {
 export async function assessApplicationPrice(
   adapter: OrderPricePolicyAdapter | undefined,
   policy: SolverPricePolicy,
-  review: UniswapXOrderReview,
+  review: OrderReview,
   now: () => number = () => Math.floor(Date.now() / 1000),
 ): Promise<Record<string, unknown>> {
   const controller = new AbortController();

@@ -213,6 +213,10 @@ export default defineConfig({
             link: '/docs/user-operation-execution',
           },
           {
+            text: 'Application-owned order rules',
+            link: '/docs/application-order-protocol',
+          },
+          {
             text: 'Order protocol adapter',
             link: '/docs/uniswapx-v3-orders',
           },

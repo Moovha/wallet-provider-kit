@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Add a generic host contract for hash-pinned application order modules. Protocol
+  adapters, settlement ABIs, fee rules and receipt interpretation remain in the
+  application backend. The provider retains current authority checks, exact order
+  digests, private signing, fixed-destination execution and durable recovery.
+- Bind installed module bytes to the order consent revision. Preserve existing
+  order profiles and hold recovery when the required application module is absent.
+- Apply per-settlement gas ceilings within existing infrastructure budgets and
+  account for reverted gas transactions without reporting a successful trade.
+- Update the documentation renderer's transitive DOMPurify dependency to 3.5.1.
+
 - Scope Safe transaction nonce conflicts to the chain and EntryPoint contract.
   Retain legacy signing-domain evidence and duplicate protection across upgrades
   and restarts without rewriting historical transactions.

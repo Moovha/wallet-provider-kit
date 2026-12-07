@@ -49,6 +49,11 @@ authorize orders. Keep this new grant separately from any call grant. OAuth
 `wallet:actions` and `wallet:sign` scopes are necessary but do not grant spending
 authority.
 
+Application-specific order rules and custom settlement remain in the application's
+backend. The optional [application-module host contract](application-order-protocol.md)
+provides private signing and durable execution without adding those adapters to
+the toolkit.
+
 ## Recipient binding {#deliver-directly-to-a-transfer-recipient}
 
 Omitting `policy.recipientPolicy`, or setting it to `self`, restricts the output

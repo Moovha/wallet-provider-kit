@@ -69,3 +69,11 @@ export type {
   OrderPricePolicyAdapter,
   OrderPriceAssessment,
 } from '../orders/application-price-policy.js';
+
+export { loadApplicationOrderProtocol } from '../orders/application-protocol.js';
+export type {
+  ApplicationOrderProtocol,
+  ApplicationOrderPolicy,
+  ApplicationOrderReview,
+  InstalledOrderProtocol,
+} from '../orders/application-protocol.js';
