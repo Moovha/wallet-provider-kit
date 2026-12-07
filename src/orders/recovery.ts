@@ -1,10 +1,8 @@
 import { Interface, zeroPadValue } from 'ethers';
 import { WalletProviderError } from '../domain/signing.js';
-import {
-  baseDutchV3Reactor,
-  uniswapXPermit2,
-  type UniswapXOrderReview,
-} from './uniswapx-v3.js';
+import { baseDutchV3Reactor, uniswapXPermit2 } from './uniswapx-v3.js';
+import type { OrderReview } from './protocol.js';
+import { verifyAtomicInputFeeReceipt } from './atomic-input-fee-recovery.js';
 import type { OrderRpc } from './price-policy.js';
 const reactor = new Interface([
   'event Fill(bytes32 indexed orderHash,address indexed filler,address indexed swapper,uint256 nonce)',
@@ -68,9 +66,11 @@ export type OrderRecovery =
 /** Uses canonical receipt effects, not a provider's "filled" label or a nonce
  * bit alone. Ambiguous batch attribution is held for review, never reimbursed. */
 export function verifyOrderFillReceipt(
-  review: UniswapXOrderReview,
+  review: OrderReview,
   receipt: Receipt,
 ): Omit<OrderFillProof, 'safeBlockHash'> | null {
+  if (review.profile === 'uniswapx-v3-atomic-input-fee-v1')
+    return verifyAtomicInputFeeReceipt(review, receipt);
   try {
     if (
       receipt.status !== '0x1' ||
@@ -178,7 +178,7 @@ export function verifyOrderFillReceipt(
  * Base settlement level; it is not a claim of Ethereum L1 finalization. */
 export async function recoverUniswapXFill(
   rpc: OrderRpc,
-  review: UniswapXOrderReview,
+  review: OrderReview,
   startBlock: number,
   genesisHash: string,
 ): Promise<OrderRecovery> {

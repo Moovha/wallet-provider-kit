@@ -14,6 +14,9 @@ import {
 } from '../../src/runtime-configuration/service.js';
 import { ApplicationCredentialCipher } from '../../src/runtime-configuration/credentials.js';
 import { UniswapXOrderService } from '../../src/orders/service.js';
+import type { UniswapXServiceOptions } from '../../src/orders/service.js';
+import type { OrderPolicy } from '../../src/orders/protocol.js';
+import { atomicInputFeeFillerInterface } from '../../src/orders/atomic-input-fee-chain.js';
 import {
   dutchV3OrderAbi,
   hashBaseUniswapXV3Order,
@@ -109,6 +112,11 @@ export async function serviceFixture(
       | import('../../src/orders/application-price-policy.js').OrderPricePolicyAdapter
       | undefined;
   },
+  orderProtocol?: {
+    configure: (fixture: ReturnType<typeof orderFixture>) => OrderPolicy;
+    rpcValues: () => Record<string, unknown[]>;
+    dispatch: NonNullable<UniswapXServiceOptions['atomicFill']>;
+  },
 ) {
   const f = orderFixture();
   if (transfers) f.policy.recipientPolicy = 'bound-transfer';
@@ -139,6 +147,7 @@ export async function serviceFixture(
     f.policy.routes[0].tokenOut.address = f.order.baseOutputs[0].token;
   }
   if (applicationPrice) f.policy.pricePolicy = applicationPrice.policy;
+  const selectedPolicy = orderProtocol?.configure(f) ?? f.policy;
   const directory = await mkdtemp(join(tmpdir(), 'wpk-orders-'));
   let db = openProviderDatabase({ directory, initialize: true });
   const owner = Wallet.createRandom();
@@ -201,7 +210,7 @@ export async function serviceFixture(
     false,
     undefined,
     undefined,
-    f.policy,
+    selectedPolicy,
   );
   await db.onboardingStore.transaction((state) => {
     state.deploymentBindings = {
@@ -367,7 +376,12 @@ export async function serviceFixture(
     else if (method === 'eth_getLogs') result = [];
     else if (method === 'eth_call') {
       const data = params[0].data;
-      const interfaces = [safeInterface, tokenInterface, poolInterface];
+      const interfaces = [
+        safeInterface,
+        tokenInterface,
+        poolInterface,
+        ...(orderProtocol ? [atomicInputFeeFillerInterface] : []),
+      ];
       const abi = interfaces.find((abi) => abi.getFunction(data.slice(0, 10)));
       if (!abi) throw new Error('unexpected function');
       const name = abi.getFunction(data.slice(0, 10))!.name;
@@ -390,6 +404,7 @@ export async function serviceFixture(
           [0, 0],
           [0, 0],
         ],
+        ...(orderProtocol?.rpcValues() ?? {}),
       };
       result = abi.encodeFunctionResult(name, values[name]);
     } else throw new Error('unexpected RPC');
@@ -419,13 +434,14 @@ export async function serviceFixture(
     randomBytes(32).toString('base64'),
   );
   const options = {
-    policy: f.policy,
+    policy: selectedPolicy,
     module,
     genesisHash,
     authorityRevision: 'active-1',
     apiKey: () => 'offline-placeholder-key',
     active: () => true,
     fetch: send,
+    ...(orderProtocol ? { atomicFill: orderProtocol.dispatch } : {}),
     pricePolicyAdapter: applicationPrice
       ? applicationPrice.createAdapter(send)
       : fx
@@ -458,6 +474,7 @@ export async function serviceFixture(
   await service.initialize();
   return {
     ...f,
+    orderPolicy: selectedPolicy,
     directory,
     get db() {
       return db;
@@ -487,7 +504,7 @@ export async function serviceFixture(
         false,
         undefined,
         undefined,
-        f.policy,
+        selectedPolicy,
       );
       service = new UniswapXOrderService(
         next,

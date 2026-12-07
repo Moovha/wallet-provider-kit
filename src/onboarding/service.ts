@@ -131,7 +131,7 @@ export class OnboardingService {
       ): import('./types.js').ApplicationPolicy;
     },
     consentNetwork?: import('../networks.js').ProviderNetwork,
-    readonly orderPolicy?: import('../orders/uniswapx-v3.js').UniswapXOrderPolicy,
+    readonly orderPolicy?: import('../orders/protocol.js').OrderPolicy,
   ) {
     const resolved = defineOnboardingPolicy(input);
     if (

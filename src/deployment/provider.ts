@@ -550,6 +550,10 @@ async function createNetworkContext(
             apiKey: () => resolveSecret(config.uniswapXOrders!.apiKey),
             active: () =>
               config.activation.enabled && config.uniswapXOrders!.enabled,
+            ...(config.uniswapXOrders.policy.profile ===
+              'uniswapx-v3-atomic-input-fee-v1' && safeWallet
+              ? { atomicFill: (input) => safeWallet.fillAtomicOrder(input) }
+              : {}),
           },
         )
       : undefined;

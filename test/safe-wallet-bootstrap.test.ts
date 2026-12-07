@@ -1,3 +1,6 @@
+import { atomicOrderFixture } from './helpers/atomic-input-fee.js';
+import { reviewAtomicInputFeeOrder } from '../src/orders/atomic-input-fee.js';
+import { atomicInputFeeFillerInterface } from '../src/orders/atomic-input-fee-chain.js';
 import { currentRuntimePolicy } from '../src/runtime-configuration/authority.js';
 import { fingerprint } from '../src/onboarding/policy.js';
 import { getRecord, removeRecord } from '../src/onboarding/records.js';
@@ -1770,4 +1773,105 @@ it('parks a cached wallet after it drains and wakes it after durable admission',
     await runtime.close();
     await t.runtime.close();
   }
+});
+
+async function atomicFillFixture(receiptStatus = '0x1', maximum = '100000000') {
+  const t = await bootstrap('100000000', 0, 0, receiptStatus, true);
+  await t.runtime.prepareFundingAddress(t.f.operatorContext, t.applicationId);
+  const order = atomicOrderFixture(Math.floor(Date.now() / 1000));
+  order.policy.maximumFillCostWei = maximum;
+  t.config.uniswapXOrders = {
+    enabled: true,
+    policy: order.policy,
+    apiKey: { env: 'OFFLINE_UNISWAP' },
+  };
+  const beforeEffect = vi.fn(async () => {});
+  const input = {
+    applicationId: t.applicationId,
+    orderId: randomUUID(),
+    encodedOrder: order.encode(),
+    signature: '0x' + '12'.repeat(65),
+    review: reviewAtomicInputFeeOrder(
+      order.encode(),
+      order.encodedRoute(),
+      order.safe,
+      order.policy,
+    ),
+    beforeEffect,
+  };
+  return { t, order, input };
+}
+it('bounds and journals the fixed atomic fill transaction under the shared funding nonce', async () => {
+  const { t, order, input } = await atomicFillFixture();
+  const sending = t.runtime.fillAtomicOrder(input);
+  void sending.catch(() => undefined);
+  await t.didDispatch;
+  t.include();
+  await sending;
+  expect(t.submitted).toHaveLength(1);
+  const transaction = t.submitted[0];
+  expect(transaction.to?.toLowerCase()).toBe(
+    order.policy.filler.address.toLowerCase(),
+  );
+  expect(transaction.value).toBe(0n);
+  const decoded = atomicInputFeeFillerInterface.decodeFunctionData(
+    'fill',
+    transaction.data,
+  );
+  expect(decoded.signedOrder.order).toBe(input.encodedOrder);
+  expect(decoded.signedOrder.sig).toBe(input.signature);
+  expect(decoded.orderHash).toBe(input.review.witnessHash);
+  expect(input.beforeEffect.mock.calls.length).toBeGreaterThanOrEqual(3);
+  const retained = (await t.stored())!.transactions;
+  expect(retained[0]).toMatchObject({
+    purpose: 'atomic-order-fill-' + input.orderId,
+    nonce: 0,
+    included: true,
+    settled: true,
+  });
+  expect(retained[0].raw).not.toBe(transaction.serialized);
+  await t.createRuntime().fillAtomicOrder(input);
+  expect(t.broadcasts).toBe(1);
+  expect((await t.stored())!.transactions).toHaveLength(1);
+});
+it('denies an atomic fill above its native cost ceiling before gas signing', async () => {
+  const { t, input } = await atomicFillFixture('0x1', '1');
+  await expect(t.runtime.fillAtomicOrder(input)).rejects.toMatchObject({
+    code: 'wallet_authorization_denied',
+  });
+  expect(t.broadcasts).toBe(0);
+  expect((await t.stored())!.transactions).toHaveLength(0);
+});
+it('settles a canonically reverted atomic gas nonce without reporting a successful fill', async () => {
+  const { t, input } = await atomicFillFixture('0x0');
+  const sending = t.runtime.fillAtomicOrder(input);
+  void sending.catch(() => undefined);
+  await t.didDispatch;
+  t.include();
+  await expect(sending).rejects.toMatchObject({
+    code: 'wallet_provider_rejected',
+  });
+  expect((await t.stored())!.transactions[0]).toMatchObject({
+    included: true,
+    settled: true,
+    reverted: true,
+  });
+  await expect(t.createRuntime().fillAtomicOrder(input)).rejects.toMatchObject({
+    code: 'wallet_provider_rejected',
+  });
+  expect(t.broadcasts).toBe(1);
+});
+it('denies altered atomic review and revoked authority before any gas transaction', async () => {
+  const { t, input } = await atomicFillFixture();
+  const changed = structuredClone({ ...input, beforeEffect: undefined });
+  changed.review.fee.amountUnits = '101';
+  await expect(
+    t.runtime.fillAtomicOrder({ ...changed, beforeEffect: input.beforeEffect }),
+  ).rejects.toMatchObject({ code: 'wallet_authorization_denied' });
+  input.beforeEffect.mockRejectedValue(new Error('offline authority revoked'));
+  await expect(t.runtime.fillAtomicOrder(input)).rejects.toThrow(
+    'offline authority revoked',
+  );
+  expect(t.broadcasts).toBe(0);
+  expect((await t.stored())!.transactions).toHaveLength(0);
 });
