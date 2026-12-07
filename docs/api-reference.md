@@ -962,7 +962,7 @@ export declare class OnboardingService {
   readonly runtimeContracts: boolean;
   readonly safeOnlyWallet: boolean;
   readonly orderPolicy?:
-    import('../orders/protocol.js').OrderPolicy | undefined;
+    import('../orders/uniswapx-v3.js').UniswapXOrderPolicy | undefined;
   readonly policy: import('./types.js').ResolvedPolicy;
   readonly installationPolicyRevision: string;
   constructor(
@@ -990,7 +990,8 @@ export declare class OnboardingService {
       ): import('./types.js').ApplicationPolicy;
     },
     consentNetwork?: import('../networks.js').ProviderNetwork,
-    orderPolicy?: import('../orders/protocol.js').OrderPolicy | undefined,
+    orderPolicy?:
+      import('../orders/uniswapx-v3.js').UniswapXOrderPolicy | undefined,
   );
   applicationAccessPolicy(
     principal: VerifiedPrincipal,
@@ -1016,7 +1017,7 @@ export declare class OnboardingService {
         max_access_days: number;
         order_policy_revision?: string | undefined;
         order_authorization?:
-          import('../orders/protocol.js').OrderPolicy | undefined;
+          import('../orders/uniswapx-v3.js').UniswapXOrderPolicy | undefined;
         action_policy_revision?: string | undefined;
         flow: 'application' | 'hosted';
         managed_renewal_available: boolean;
@@ -1027,7 +1028,7 @@ export declare class OnboardingService {
         runtime_contract_terms: import('../runtime-configuration/authority.js').RuntimePolicySnapshot;
         order_policy_revision?: string | undefined;
         order_authorization?:
-          import('../orders/protocol.js').OrderPolicy | undefined;
+          import('../orders/uniswapx-v3.js').UniswapXOrderPolicy | undefined;
         action_policy_revision: string | undefined;
         wallet_sharing?:
           | {
@@ -1225,7 +1226,7 @@ export declare class OnboardingService {
     max_access_days: number;
     order_policy_revision?: string | undefined;
     order_authorization?:
-      import('../orders/protocol.js').OrderPolicy | undefined;
+      import('../orders/uniswapx-v3.js').UniswapXOrderPolicy | undefined;
     action_policy_revision?: string | undefined;
     flow: 'application' | 'hosted';
     managed_renewal_available: boolean;
@@ -3109,10 +3110,13 @@ export interface OrderPriceAssessment {
 /** Trusted host code, selected by the operator, never by an application request. */
 export interface OrderPricePolicyAdapter {
   version: 1;
-  validate(policy: SolverPricePolicy, routes: OrderPolicy['routes']): boolean;
+  validate(
+    policy: SolverPricePolicy,
+    routes: UniswapXOrderPolicy['routes'],
+  ): boolean;
   assess(input: {
     policy: SolverPricePolicy;
-    review: OrderReview;
+    review: UniswapXOrderReview;
     signal: AbortSignal;
   }): Promise<OrderPriceAssessment>;
 }
@@ -3162,7 +3166,7 @@ export interface ProviderConfiguration {
   }[];
   uniswapXOrders?: {
     enabled: boolean;
-    policy: import('../orders/protocol.js').OrderPolicy;
+    policy: import('../orders/uniswapx-v3.js').UniswapXOrderPolicy;
     apiKey: SecretReference;
     pricePolicyAdapter?: {
       path: string;

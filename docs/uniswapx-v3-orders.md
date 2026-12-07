@@ -27,7 +27,7 @@ explicit `uniswapXOrders.enabled` setting; the
 shape. Keep the Trading API key in the referenced private environment variable.
 Do not put a key in JSON, an example, a request body or a repository.
 
-The `uniswapx-v3-order-v1` policy pins the reactor runtime, cosigner, input/output token runtimes and any
+The policy pins the reactor runtime, cosigner, input/output token runtimes and any
 proxy implementation, price profile, fee recipient, fee rate, validity and gross
 input ceilings. Each route has both `maximumInputUnits` and
 `maximumLifetimeInputUnits`. The lifetime reservation is per application, account
@@ -49,58 +49,9 @@ authorize orders. Keep this new grant separately from any call grant. OAuth
 `wallet:actions` and `wallet:sign` scopes are necessary but do not grant spending
 authority.
 
-## Atomic input-fee settlement
-
-The separate `uniswapx-v3-atomic-input-fee-v1` policy signs a fixed-input,
-self-swap order with two fixed outputs: an exact input-token fee to the configured
-fee recipient and an output-token minimum to the sending Safe. A pinned custom
-filler executes the committed swap route and settles both outputs in the same
-transaction. The application owns fee calculation, route selection and independent
-price policy. This profile does not submit mixed-token outputs to the public
-Trading API or establish public solver support.
-
-Configure the reactor, direct filler and swap-helper runtime hashes, token and
-proxy pins, fee recipient, allowed protocols, quote age, slippage, validity,
-`maximumFillCostWei` and route limits. Each route specifies `feeAmountUnits`,
-`maximumInputUnits` and `maximumLifetimeInputUnits`. These are operator limits,
-not request-selected prices. Changing the policy requires fresh owner consent.
-The existing `uniswapx-v3-order-v1` profile retains its output-fee contract.
-
-The submitted quote must include the exact ABI-encoded swap route in
-`orderInfo.atomicRoute`. Its hash is signed as additional validation data. The
-provider requires canonical fixed input and output amounts, no auction or gas
-adjustments, no vault route, no recipient redirect, and a valid cosignature over
-the exact envelope. The cosignature does not replace owner authorization. The
-provider reads the pinned filler's immutable addresses, chain, fee, remaining
-input capacity and limits at the same canonical snapshot as wallet admission.
-Missing allowance returns `requires_approval` before maker signing. Approval
-latency does not extend the quote's freshness; obtain a fresh quote and explicit
-review if the original expires.
-
-The provider retains the maker signature privately and constructs the fixed
-filler call internally. Its gas-wallet journal shares nonce exclusion and budget
-reservations with other infrastructure transactions. `maximumFillCostWei` adds a
-per-fill ceiling; existing application and infrastructure ceilings still apply.
-Current wallet authority, allowance, code pins and price policy are checked again
-before gas signing and broadcast. The internal adapter accepts no generic call
-or application-selected execution destination.
-
-An interrupted dispatch remains uncertain. A restart or repeated application
-request cannot create another maker signature or filler dispatch. Gas journal
-recovery only observes existing transactions. A canonical reverted fill consumes
-the gas nonce and retains its cost reservation without reporting a successful
-swap. Order recovery separately requires the reactor Fill event, matching filler
-settlement event, exact gross input debit, exact input fee and net output, including
-any surplus returned to the sender. A reverted transaction does not prove that
-an unexpired signed order can no longer fill.
-
-Both order profiles require independent security review before financial
-activation, as described in [release preparation](releases.md#verify-the-candidate).
-Offline fixtures and local chain forks do not establish production readiness.
-
 ## Recipient binding {#deliver-directly-to-a-transfer-recipient}
 
-For `uniswapx-v3-order-v1`, omitting `policy.recipientPolicy`, or setting it to `self`, restricts the output
+Omitting `policy.recipientPolicy`, or setting it to `self`, restricts the output
 to the sending Safe. `bound-transfer` permits an explicitly bound destination and
 changes the order policy revision; existing call or self-swap grants do not gain
 transfer authority without fresh consent.
@@ -217,7 +168,7 @@ order; there is no spot-only fallback.
 ## Recover uncertain effects
 
 The signing attempt is durable before backend dispatch. A backend timeout retains
-unknown signing exposure; a restart cannot issue a replacement signature. For `uniswapx-v3-order-v1`, before
+unknown signing exposure; a restart cannot issue a replacement signature. Before
 the single Trading API POST, the provider records dispatch durably. An interrupted,
 rejected or ambiguous POST is never automatically repeated. Retrying the same key
 returns the retained order and performs read-only reconciliation.
@@ -225,7 +176,7 @@ returns the retained order and performs read-only reconciliation.
 The worker scans the bounded signed validity interval even after a long outage.
 Success requires a canonical Base `safe` receipt with the pinned reactor's exact
 Fill hash, swapper and nonce, exact gross input debit, recipient output and proportional
-fee transfers for the configured profile. Ambiguous batch effects, unexplained consumed nonces or malformed
+fee transfers. Ambiguous batch effects, unexplained consumed nonces or malformed
 receipts become `needs_review`. API status and absent lookup results do not prove
 success or failure. `chain_finalized` is separate from Base safe settlement; the
 worker rechecks observations until finalized and holds contradictory effects.

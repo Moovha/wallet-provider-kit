@@ -5152,67 +5152,6 @@ export interface operations {
                              * @enum {unknown}
                              */
                             recipientPolicy?: "self" | "bound-transfer";
-                        } | {
-                            /** @enum {unknown} */
-                            profile: "uniswapx-v3-atomic-input-fee-v1";
-                            reactorCodeHash: string;
-                            filler: {
-                                address: string;
-                                codeHash: string;
-                            };
-                            swapHelper: {
-                                address: string;
-                                codeHash: string;
-                            };
-                            feeRecipient: string;
-                            maximumValiditySeconds: number;
-                            maximumQuoteAgeSeconds: number;
-                            maximumSlippageBps: number;
-                            maximumFillCostWei: string;
-                            protocols: number[];
-                            pricePolicy: {
-                                /** @enum {unknown} */
-                                profile: "solver-twap-benchmark-v1";
-                                pool: {
-                                    address: string;
-                                    codeHash: string;
-                                };
-                                /** @enum {unknown} */
-                                lookbackSeconds: 1800;
-                                /** @enum {unknown} */
-                                maximumLossBps: 200;
-                                /** @enum {unknown} */
-                                maximumSpotDivergenceBps: 100;
-                            } | ({
-                                profile: string;
-                            } & {
-                                [key: string]: unknown;
-                            });
-                            routes: {
-                                tokenIn: {
-                                    address: string;
-                                    codeHash: string;
-                                    implementation?: {
-                                        address: string;
-                                        codeHash: string;
-                                        /** @enum {unknown} */
-                                        storageLayout?: "eip1967" | "zeppelinos";
-                                    };
-                                };
-                                tokenOut: {
-                                    address: string;
-                                    codeHash: string;
-                                    implementation?: {
-                                        address: string;
-                                        codeHash: string;
-                                        /** @enum {unknown} */
-                                        storageLayout?: "eip1967" | "zeppelinos";
-                                    };
-                                };
-                                maximumInputUnits: string;
-                                maximumLifetimeInputUnits: string;
-                                feeAmountUnits: string;
-                            }[];
                         };
                         contract_call_terms?: {
                             policy: {
@@ -7709,33 +7648,6 @@ export interface operations {
                                 minimumAmountUnits: string;
                                 quotedStartAmountUnits: string;
                             };
-                        } | {
-                            /** @enum {unknown} */
-                            profile: "uniswapx-v3-atomic-input-fee-v1";
-                            swapper: string;
-                            recipient?: string;
-                            nonce: string;
-                            tokenIn: string;
-                            tokenOut: string;
-                            amountInUnits: string;
-                            minimumAmountOutUnits: string;
-                            deadline: number;
-                            witnessHash: string;
-                            permit2Digest: string;
-                            safeMessageDigest: string;
-                            cosignerDigest: string;
-                            fee: {
-                                /** @enum {unknown} */
-                                policy: "uniswapx_fixed_input_fee_v1";
-                                token: string;
-                                recipient: string;
-                                amountUnits: string;
-                            };
-                            settlement: {
-                                filler: string;
-                                routeHash: string;
-                                encodedRoute: string;
-                            };
                         };
                         approval_calls?: {
                             to: string;
@@ -7995,33 +7907,6 @@ export interface operations {
                                 basisPoints: number;
                                 minimumAmountUnits: string;
                                 quotedStartAmountUnits: string;
-                            };
-                        } | {
-                            /** @enum {unknown} */
-                            profile: "uniswapx-v3-atomic-input-fee-v1";
-                            swapper: string;
-                            recipient?: string;
-                            nonce: string;
-                            tokenIn: string;
-                            tokenOut: string;
-                            amountInUnits: string;
-                            minimumAmountOutUnits: string;
-                            deadline: number;
-                            witnessHash: string;
-                            permit2Digest: string;
-                            safeMessageDigest: string;
-                            cosignerDigest: string;
-                            fee: {
-                                /** @enum {unknown} */
-                                policy: "uniswapx_fixed_input_fee_v1";
-                                token: string;
-                                recipient: string;
-                                amountUnits: string;
-                            };
-                            settlement: {
-                                filler: string;
-                                routeHash: string;
-                                encodedRoute: string;
                             };
                         };
                         approval_calls?: {

@@ -1,4 +1,4 @@
-import { validateOrderPolicy } from '../orders/protocol.js';
+import { validateUniswapXOrderPolicy } from '../orders/uniswapx-v3.js';
 import { validateFundingAllocation } from '../sponsorship/infrastructure-funding.js';
 import { networkConfigurations } from './network-configuration.js';
 import type { ProviderNetwork } from '../networks.js';
@@ -52,7 +52,7 @@ export interface ProviderConfiguration {
   }[];
   uniswapXOrders?: {
     enabled: boolean;
-    policy: import('../orders/protocol.js').OrderPolicy;
+    policy: import('../orders/uniswapx-v3.js').UniswapXOrderPolicy;
     apiKey: SecretReference;
     pricePolicyAdapter?: { path: string; sha256: string };
   };
@@ -203,7 +203,7 @@ export function validateProviderConfiguration(
           !candidate.runtimeConfiguration?.credentialKey
         )
           throw new Error();
-        validateOrderPolicy(candidate.uniswapXOrders.policy);
+        validateUniswapXOrderPolicy(candidate.uniswapXOrders.policy);
       }
     for (const wallet of [
       config.safeWallet,

@@ -2,16 +2,6 @@
 
 ## Unreleased
 
-- Add the opt-in `uniswapx-v3-atomic-input-fee-v1` order profile with fixed
-  input-token fees, signed swap-route commitments and pinned custom-filler checks.
-  Maker signatures stay private; fill transactions use the existing durable gas
-  journal and retain all application and infrastructure cost ceilings.
-- Recover atomic fills from exact canonical token effects and settlement events.
-  Reverted gas transactions settle their nonce without reporting a successful
-  swap; repeated requests and restarts do not create another order dispatch.
-  Existing output-fee orders keep their admission and recovery contracts.
-- Update the documentation renderer's transitive DOMPurify dependency to 3.5.1.
-
 - Scope Safe transaction nonce conflicts to the chain and EntryPoint contract.
   Retain legacy signing-domain evidence and duplicate protection across upgrades
   and restarts without rewriting historical transactions.

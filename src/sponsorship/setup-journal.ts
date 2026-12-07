@@ -20,8 +20,6 @@ export interface SetupTransaction {
   included?: boolean;
   settled?: boolean;
   submitted?: boolean;
-  /** A consumed funding-account nonce with reverted atomic settlement, not a successful customer order. */
-  reverted?: boolean;
 }
 
 /** Move retained setup attempts without changing their order or dispatch identity. */

@@ -2550,372 +2550,78 @@ Success response schema:
       "type": "string"
     },
     "order_authorization": {
-      "oneOf": [
-        {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "profile",
+        "maximumValiditySeconds",
+        "reactorCodeHash",
+        "cosigner",
+        "fee",
+        "routes",
+        "pricePolicy"
+      ],
+      "properties": {
+        "profile": {
+          "enum": ["uniswapx-v3-order-v1"]
+        },
+        "maximumValiditySeconds": {
+          "type": "integer",
+          "minimum": 30,
+          "maximum": 600
+        },
+        "reactorCodeHash": {
+          "type": "string",
+          "pattern": "^0x[a-f0-9]{64}$"
+        },
+        "cosigner": {
+          "type": "string",
+          "pattern": "^0x[0-9a-fA-F]{40}$"
+        },
+        "fee": {
           "type": "object",
           "additionalProperties": false,
-          "required": [
-            "profile",
-            "maximumValiditySeconds",
-            "reactorCodeHash",
-            "cosigner",
-            "fee",
-            "routes",
-            "pricePolicy"
-          ],
+          "required": ["basisPoints", "recipient"],
           "properties": {
-            "profile": {
-              "enum": ["uniswapx-v3-order-v1"]
-            },
-            "maximumValiditySeconds": {
+            "basisPoints": {
               "type": "integer",
-              "minimum": 30,
-              "maximum": 600
+              "minimum": 1,
+              "maximum": 500
             },
-            "reactorCodeHash": {
-              "type": "string",
-              "pattern": "^0x[a-f0-9]{64}$"
-            },
-            "cosigner": {
+            "recipient": {
               "type": "string",
               "pattern": "^0x[0-9a-fA-F]{40}$"
-            },
-            "fee": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["basisPoints", "recipient"],
-              "properties": {
-                "basisPoints": {
-                  "type": "integer",
-                  "minimum": 1,
-                  "maximum": 500
-                },
-                "recipient": {
-                  "type": "string",
-                  "pattern": "^0x[0-9a-fA-F]{40}$"
-                }
-              }
-            },
-            "routes": {
-              "type": "array",
-              "minItems": 1,
-              "maxItems": 4,
-              "items": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": [
-                  "tokenIn",
-                  "tokenOut",
-                  "maximumInputUnits",
-                  "maximumLifetimeInputUnits"
-                ],
-                "properties": {
-                  "tokenIn": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["address", "codeHash"],
-                    "properties": {
-                      "address": {
-                        "type": "string",
-                        "pattern": "^0x[0-9a-fA-F]{40}$"
-                      },
-                      "codeHash": {
-                        "type": "string",
-                        "pattern": "^0x[a-f0-9]{64}$"
-                      },
-                      "implementation": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["address", "codeHash"],
-                        "properties": {
-                          "address": {
-                            "type": "string",
-                            "pattern": "^0x[0-9a-fA-F]{40}$"
-                          },
-                          "codeHash": {
-                            "type": "string",
-                            "pattern": "^0x[a-f0-9]{64}$"
-                          },
-                          "storageLayout": {
-                            "enum": ["eip1967", "zeppelinos"]
-                          }
-                        }
-                      }
-                    }
-                  },
-                  "tokenOut": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["address", "codeHash"],
-                    "properties": {
-                      "address": {
-                        "type": "string",
-                        "pattern": "^0x[0-9a-fA-F]{40}$"
-                      },
-                      "codeHash": {
-                        "type": "string",
-                        "pattern": "^0x[a-f0-9]{64}$"
-                      },
-                      "implementation": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["address", "codeHash"],
-                        "properties": {
-                          "address": {
-                            "type": "string",
-                            "pattern": "^0x[0-9a-fA-F]{40}$"
-                          },
-                          "codeHash": {
-                            "type": "string",
-                            "pattern": "^0x[a-f0-9]{64}$"
-                          },
-                          "storageLayout": {
-                            "enum": ["eip1967", "zeppelinos"]
-                          }
-                        }
-                      }
-                    }
-                  },
-                  "maximumInputUnits": {
-                    "type": "string",
-                    "pattern": "^[1-9][0-9]{0,38}$"
-                  },
-                  "maximumLifetimeInputUnits": {
-                    "type": "string",
-                    "pattern": "^[1-9][0-9]{0,38}$"
-                  }
-                }
-              }
-            },
-            "pricePolicy": {
-              "oneOf": [
-                {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": [
-                    "profile",
-                    "pool",
-                    "lookbackSeconds",
-                    "maximumLossBps",
-                    "maximumSpotDivergenceBps"
-                  ],
-                  "properties": {
-                    "profile": {
-                      "enum": ["solver-twap-benchmark-v1"]
-                    },
-                    "pool": {
-                      "type": "object",
-                      "additionalProperties": false,
-                      "required": ["address", "codeHash"],
-                      "properties": {
-                        "address": {
-                          "type": "string",
-                          "pattern": "^0x[0-9a-fA-F]{40}$"
-                        },
-                        "codeHash": {
-                          "type": "string",
-                          "pattern": "^0x[a-f0-9]{64}$"
-                        }
-                      }
-                    },
-                    "lookbackSeconds": {
-                      "enum": [1800]
-                    },
-                    "maximumLossBps": {
-                      "enum": [200]
-                    },
-                    "maximumSpotDivergenceBps": {
-                      "enum": [100]
-                    }
-                  }
-                },
-                {
-                  "type": "object",
-                  "required": ["profile"],
-                  "maxProperties": 32,
-                  "properties": {
-                    "profile": {
-                      "type": "string",
-                      "pattern": "^[a-z][a-z0-9-]{0,127}$",
-                      "not": {
-                        "enum": ["solver-twap-benchmark-v1"]
-                      }
-                    }
-                  },
-                  "additionalProperties": true
-                }
-              ]
-            },
-            "recipientPolicy": {
-              "enum": ["self", "bound-transfer"],
-              "description": "Defaults to self. bound-transfer permits an explicit recipient matching the signed output and requires fresh order consent."
             }
           }
         },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "profile",
-            "reactorCodeHash",
-            "filler",
-            "swapHelper",
-            "feeRecipient",
-            "maximumValiditySeconds",
-            "maximumQuoteAgeSeconds",
-            "maximumSlippageBps",
-            "maximumFillCostWei",
-            "protocols",
-            "pricePolicy",
-            "routes"
-          ],
-          "properties": {
-            "profile": {
-              "enum": ["uniswapx-v3-atomic-input-fee-v1"]
-            },
-            "reactorCodeHash": {
-              "type": "string",
-              "pattern": "^0x[a-f0-9]{64}$"
-            },
-            "filler": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["address", "codeHash"],
-              "properties": {
-                "address": {
-                  "type": "string",
-                  "pattern": "^0x[0-9a-fA-F]{40}$"
-                },
-                "codeHash": {
-                  "type": "string",
-                  "pattern": "^0x[a-f0-9]{64}$"
-                }
-              }
-            },
-            "swapHelper": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["address", "codeHash"],
-              "properties": {
-                "address": {
-                  "type": "string",
-                  "pattern": "^0x[0-9a-fA-F]{40}$"
-                },
-                "codeHash": {
-                  "type": "string",
-                  "pattern": "^0x[a-f0-9]{64}$"
-                }
-              }
-            },
-            "feeRecipient": {
-              "type": "string",
-              "pattern": "^0x[0-9a-fA-F]{40}$"
-            },
-            "maximumValiditySeconds": {
-              "type": "integer",
-              "minimum": 30,
-              "maximum": 600
-            },
-            "maximumQuoteAgeSeconds": {
-              "type": "integer",
-              "minimum": 1,
-              "maximum": 30
-            },
-            "maximumSlippageBps": {
-              "type": "integer",
-              "minimum": 0,
-              "maximum": 1000
-            },
-            "maximumFillCostWei": {
-              "type": "string",
-              "pattern": "^[1-9][0-9]{0,38}$"
-            },
-            "protocols": {
-              "type": "array",
-              "minItems": 1,
-              "maxItems": 8,
-              "uniqueItems": true,
-              "items": {
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 255
-              }
-            },
-            "pricePolicy": {
-              "oneOf": [
-                {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": [
-                    "profile",
-                    "pool",
-                    "lookbackSeconds",
-                    "maximumLossBps",
-                    "maximumSpotDivergenceBps"
-                  ],
-                  "properties": {
-                    "profile": {
-                      "enum": ["solver-twap-benchmark-v1"]
-                    },
-                    "pool": {
-                      "type": "object",
-                      "additionalProperties": false,
-                      "required": ["address", "codeHash"],
-                      "properties": {
-                        "address": {
-                          "type": "string",
-                          "pattern": "^0x[0-9a-fA-F]{40}$"
-                        },
-                        "codeHash": {
-                          "type": "string",
-                          "pattern": "^0x[a-f0-9]{64}$"
-                        }
-                      }
-                    },
-                    "lookbackSeconds": {
-                      "enum": [1800]
-                    },
-                    "maximumLossBps": {
-                      "enum": [200]
-                    },
-                    "maximumSpotDivergenceBps": {
-                      "enum": [100]
-                    }
-                  }
-                },
-                {
-                  "type": "object",
-                  "required": ["profile"],
-                  "maxProperties": 32,
-                  "properties": {
-                    "profile": {
-                      "type": "string",
-                      "pattern": "^[a-z][a-z0-9-]{0,127}$",
-                      "not": {
-                        "enum": ["solver-twap-benchmark-v1"]
-                      }
-                    }
-                  },
-                  "additionalProperties": true
-                }
-              ]
-            },
-            "routes": {
-              "type": "array",
-              "minItems": 1,
-              "maxItems": 4,
-              "items": {
+        "routes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 4,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "tokenIn",
+              "tokenOut",
+              "maximumInputUnits",
+              "maximumLifetimeInputUnits"
+            ],
+            "properties": {
+              "tokenIn": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": [
-                  "tokenIn",
-                  "tokenOut",
-                  "maximumInputUnits",
-                  "maximumLifetimeInputUnits",
-                  "feeAmountUnits"
-                ],
+                "required": ["address", "codeHash"],
                 "properties": {
-                  "tokenIn": {
+                  "address": {
+                    "type": "string",
+                    "pattern": "^0x[0-9a-fA-F]{40}$"
+                  },
+                  "codeHash": {
+                    "type": "string",
+                    "pattern": "^0x[a-f0-9]{64}$"
+                  },
+                  "implementation": {
                     "type": "object",
                     "additionalProperties": false,
                     "required": ["address", "codeHash"],
@@ -2928,77 +2634,121 @@ Success response schema:
                         "type": "string",
                         "pattern": "^0x[a-f0-9]{64}$"
                       },
-                      "implementation": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["address", "codeHash"],
-                        "properties": {
-                          "address": {
-                            "type": "string",
-                            "pattern": "^0x[0-9a-fA-F]{40}$"
-                          },
-                          "codeHash": {
-                            "type": "string",
-                            "pattern": "^0x[a-f0-9]{64}$"
-                          },
-                          "storageLayout": {
-                            "enum": ["eip1967", "zeppelinos"]
-                          }
-                        }
+                      "storageLayout": {
+                        "enum": ["eip1967", "zeppelinos"]
                       }
                     }
-                  },
-                  "tokenOut": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["address", "codeHash"],
-                    "properties": {
-                      "address": {
-                        "type": "string",
-                        "pattern": "^0x[0-9a-fA-F]{40}$"
-                      },
-                      "codeHash": {
-                        "type": "string",
-                        "pattern": "^0x[a-f0-9]{64}$"
-                      },
-                      "implementation": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["address", "codeHash"],
-                        "properties": {
-                          "address": {
-                            "type": "string",
-                            "pattern": "^0x[0-9a-fA-F]{40}$"
-                          },
-                          "codeHash": {
-                            "type": "string",
-                            "pattern": "^0x[a-f0-9]{64}$"
-                          },
-                          "storageLayout": {
-                            "enum": ["eip1967", "zeppelinos"]
-                          }
-                        }
-                      }
-                    }
-                  },
-                  "maximumInputUnits": {
-                    "type": "string",
-                    "pattern": "^[1-9][0-9]{0,38}$"
-                  },
-                  "maximumLifetimeInputUnits": {
-                    "type": "string",
-                    "pattern": "^[1-9][0-9]{0,38}$"
-                  },
-                  "feeAmountUnits": {
-                    "type": "string",
-                    "pattern": "^[1-9][0-9]{0,38}$"
                   }
                 }
+              },
+              "tokenOut": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["address", "codeHash"],
+                "properties": {
+                  "address": {
+                    "type": "string",
+                    "pattern": "^0x[0-9a-fA-F]{40}$"
+                  },
+                  "codeHash": {
+                    "type": "string",
+                    "pattern": "^0x[a-f0-9]{64}$"
+                  },
+                  "implementation": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["address", "codeHash"],
+                    "properties": {
+                      "address": {
+                        "type": "string",
+                        "pattern": "^0x[0-9a-fA-F]{40}$"
+                      },
+                      "codeHash": {
+                        "type": "string",
+                        "pattern": "^0x[a-f0-9]{64}$"
+                      },
+                      "storageLayout": {
+                        "enum": ["eip1967", "zeppelinos"]
+                      }
+                    }
+                  }
+                }
+              },
+              "maximumInputUnits": {
+                "type": "string",
+                "pattern": "^[1-9][0-9]{0,38}$"
+              },
+              "maximumLifetimeInputUnits": {
+                "type": "string",
+                "pattern": "^[1-9][0-9]{0,38}$"
               }
             }
           }
+        },
+        "pricePolicy": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "profile",
+                "pool",
+                "lookbackSeconds",
+                "maximumLossBps",
+                "maximumSpotDivergenceBps"
+              ],
+              "properties": {
+                "profile": {
+                  "enum": ["solver-twap-benchmark-v1"]
+                },
+                "pool": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["address", "codeHash"],
+                  "properties": {
+                    "address": {
+                      "type": "string",
+                      "pattern": "^0x[0-9a-fA-F]{40}$"
+                    },
+                    "codeHash": {
+                      "type": "string",
+                      "pattern": "^0x[a-f0-9]{64}$"
+                    }
+                  }
+                },
+                "lookbackSeconds": {
+                  "enum": [1800]
+                },
+                "maximumLossBps": {
+                  "enum": [200]
+                },
+                "maximumSpotDivergenceBps": {
+                  "enum": [100]
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": ["profile"],
+              "maxProperties": 32,
+              "properties": {
+                "profile": {
+                  "type": "string",
+                  "pattern": "^[a-z][a-z0-9-]{0,127}$",
+                  "not": {
+                    "enum": ["solver-twap-benchmark-v1"]
+                  }
+                }
+              },
+              "additionalProperties": true
+            }
+          ]
+        },
+        "recipientPolicy": {
+          "enum": ["self", "bound-transfer"],
+          "description": "Defaults to self. bound-transfer permits an explicit recipient matching the signed output and requires fresh order consent."
         }
-      ]
+      }
     },
     "contract_call_terms": {
       "type": "object",
@@ -5748,141 +5498,91 @@ Success response schema:
       ]
     },
     "review": {
-      "oneOf": [
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "profile",
-            "swapper",
-            "nonce",
-            "tokenIn",
-            "tokenOut",
-            "amountInUnits",
-            "minimumAmountOutUnits",
-            "deadline",
-            "fee",
-            "witnessHash",
-            "permit2Digest",
-            "safeMessageDigest",
-            "cosignerDigest"
-          ],
-          "properties": {
-            "profile": {
-              "enum": ["uniswapx-v3-order-v1"]
-            },
-            "swapper": {
-              "type": "string",
-              "pattern": "^0x[0-9a-fA-F]{40}$"
-            },
-            "recipient": {
-              "type": "string",
-              "pattern": "^0x[0-9a-fA-F]{40}$"
-            },
-            "nonce": {
-              "type": "string",
-              "pattern": "^(0|[1-9][0-9]{0,77})$"
-            },
-            "tokenIn": {
-              "type": "string",
-              "pattern": "^0x[0-9a-fA-F]{40}$"
-            },
-            "tokenOut": {
-              "type": "string",
-              "pattern": "^0x[0-9a-fA-F]{40}$"
-            },
-            "amountInUnits": {
-              "type": "string",
-              "pattern": "^[1-9][0-9]{0,38}$"
-            },
-            "minimumAmountOutUnits": {
-              "type": "string",
-              "pattern": "^[1-9][0-9]{0,38}$"
-            },
-            "deadline": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "witnessHash": {
-              "type": "string",
-              "pattern": "^0x[0-9a-fA-F]{64}$"
-            },
-            "permit2Digest": {
-              "type": "string",
-              "pattern": "^0x[0-9a-fA-F]{64}$"
-            },
-            "safeMessageDigest": {
-              "type": "string",
-              "pattern": "^0x[0-9a-fA-F]{64}$"
-            },
-            "cosignerDigest": {
-              "type": "string",
-              "pattern": "^0x[0-9a-fA-F]{64}$"
-            },
-            "fee": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": [
-                "policy",
-                "token",
-                "recipient",
-                "basisPoints",
-                "minimumAmountUnits",
-                "quotedStartAmountUnits"
-              ],
-              "properties": {
-                "policy": {
-                  "enum": ["uniswapx_output_fee_v1"]
-                },
-                "token": {
-                  "type": "string",
-                  "pattern": "^0x[0-9a-fA-F]{40}$"
-                },
-                "recipient": {
-                  "type": "string",
-                  "pattern": "^0x[0-9a-fA-F]{40}$"
-                },
-                "basisPoints": {
-                  "type": "integer",
-                  "minimum": 1,
-                  "maximum": 500
-                },
-                "minimumAmountUnits": {
-                  "type": "string",
-                  "pattern": "^[1-9][0-9]{0,38}$"
-                },
-                "quotedStartAmountUnits": {
-                  "type": "string",
-                  "pattern": "^[1-9][0-9]{0,38}$"
-                }
-              }
-            }
-          }
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "profile",
+        "swapper",
+        "nonce",
+        "tokenIn",
+        "tokenOut",
+        "amountInUnits",
+        "minimumAmountOutUnits",
+        "deadline",
+        "fee",
+        "witnessHash",
+        "permit2Digest",
+        "safeMessageDigest",
+        "cosignerDigest"
+      ],
+      "properties": {
+        "profile": {
+          "enum": ["uniswapx-v3-order-v1"]
         },
-        {
+        "swapper": {
+          "type": "string",
+          "pattern": "^0x[0-9a-fA-F]{40}$"
+        },
+        "recipient": {
+          "type": "string",
+          "pattern": "^0x[0-9a-fA-F]{40}$"
+        },
+        "nonce": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]{0,77})$"
+        },
+        "tokenIn": {
+          "type": "string",
+          "pattern": "^0x[0-9a-fA-F]{40}$"
+        },
+        "tokenOut": {
+          "type": "string",
+          "pattern": "^0x[0-9a-fA-F]{40}$"
+        },
+        "amountInUnits": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,38}$"
+        },
+        "minimumAmountOutUnits": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,38}$"
+        },
+        "deadline": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "witnessHash": {
+          "type": "string",
+          "pattern": "^0x[0-9a-fA-F]{64}$"
+        },
+        "permit2Digest": {
+          "type": "string",
+          "pattern": "^0x[0-9a-fA-F]{64}$"
+        },
+        "safeMessageDigest": {
+          "type": "string",
+          "pattern": "^0x[0-9a-fA-F]{64}$"
+        },
+        "cosignerDigest": {
+          "type": "string",
+          "pattern": "^0x[0-9a-fA-F]{64}$"
+        },
+        "fee": {
           "type": "object",
           "additionalProperties": false,
           "required": [
-            "profile",
-            "swapper",
-            "nonce",
-            "tokenIn",
-            "tokenOut",
-            "amountInUnits",
-            "minimumAmountOutUnits",
-            "deadline",
-            "fee",
-            "settlement",
-            "witnessHash",
-            "permit2Digest",
-            "safeMessageDigest",
-            "cosignerDigest"
+            "policy",
+            "token",
+            "recipient",
+            "basisPoints",
+            "minimumAmountUnits",
+            "quotedStartAmountUnits"
           ],
           "properties": {
-            "profile": {
-              "enum": ["uniswapx-v3-atomic-input-fee-v1"]
+            "policy": {
+              "enum": ["uniswapx_output_fee_v1"]
             },
-            "swapper": {
+            "token": {
               "type": "string",
               "pattern": "^0x[0-9a-fA-F]{40}$"
             },
@@ -5890,91 +5590,22 @@ Success response schema:
               "type": "string",
               "pattern": "^0x[0-9a-fA-F]{40}$"
             },
-            "nonce": {
-              "type": "string",
-              "pattern": "^(0|[1-9][0-9]{0,77})$"
-            },
-            "tokenIn": {
-              "type": "string",
-              "pattern": "^0x[0-9a-fA-F]{40}$"
-            },
-            "tokenOut": {
-              "type": "string",
-              "pattern": "^0x[0-9a-fA-F]{40}$"
-            },
-            "amountInUnits": {
-              "type": "string",
-              "pattern": "^[1-9][0-9]{0,38}$"
-            },
-            "minimumAmountOutUnits": {
-              "type": "string",
-              "pattern": "^[1-9][0-9]{0,38}$"
-            },
-            "deadline": {
+            "basisPoints": {
               "type": "integer",
-              "minimum": 1
+              "minimum": 1,
+              "maximum": 500
             },
-            "witnessHash": {
+            "minimumAmountUnits": {
               "type": "string",
-              "pattern": "^0x[0-9a-fA-F]{64}$"
+              "pattern": "^[1-9][0-9]{0,38}$"
             },
-            "permit2Digest": {
+            "quotedStartAmountUnits": {
               "type": "string",
-              "pattern": "^0x[0-9a-fA-F]{64}$"
-            },
-            "safeMessageDigest": {
-              "type": "string",
-              "pattern": "^0x[0-9a-fA-F]{64}$"
-            },
-            "cosignerDigest": {
-              "type": "string",
-              "pattern": "^0x[0-9a-fA-F]{64}$"
-            },
-            "fee": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["policy", "token", "recipient", "amountUnits"],
-              "properties": {
-                "policy": {
-                  "enum": ["uniswapx_fixed_input_fee_v1"]
-                },
-                "token": {
-                  "type": "string",
-                  "pattern": "^0x[0-9a-fA-F]{40}$"
-                },
-                "recipient": {
-                  "type": "string",
-                  "pattern": "^0x[0-9a-fA-F]{40}$"
-                },
-                "amountUnits": {
-                  "type": "string",
-                  "pattern": "^[1-9][0-9]{0,38}$"
-                }
-              }
-            },
-            "settlement": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["filler", "routeHash", "encodedRoute"],
-              "properties": {
-                "filler": {
-                  "type": "string",
-                  "pattern": "^0x[0-9a-fA-F]{40}$"
-                },
-                "routeHash": {
-                  "type": "string",
-                  "pattern": "^0x[0-9a-fA-F]{64}$"
-                },
-                "encodedRoute": {
-                  "type": "string",
-                  "pattern": "^0x[0-9a-fA-F]+$",
-                  "maxLength": 16386
-                }
-              }
+              "pattern": "^[1-9][0-9]{0,38}$"
             }
           }
         }
-      ]
+      }
     },
     "approval_calls": {
       "type": "array",
@@ -6177,141 +5808,91 @@ Success response schema:
       ]
     },
     "review": {
-      "oneOf": [
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "profile",
-            "swapper",
-            "nonce",
-            "tokenIn",
-            "tokenOut",
-            "amountInUnits",
-            "minimumAmountOutUnits",
-            "deadline",
-            "fee",
-            "witnessHash",
-            "permit2Digest",
-            "safeMessageDigest",
-            "cosignerDigest"
-          ],
-          "properties": {
-            "profile": {
-              "enum": ["uniswapx-v3-order-v1"]
-            },
-            "swapper": {
-              "type": "string",
-              "pattern": "^0x[0-9a-fA-F]{40}$"
-            },
-            "recipient": {
-              "type": "string",
-              "pattern": "^0x[0-9a-fA-F]{40}$"
-            },
-            "nonce": {
-              "type": "string",
-              "pattern": "^(0|[1-9][0-9]{0,77})$"
-            },
-            "tokenIn": {
-              "type": "string",
-              "pattern": "^0x[0-9a-fA-F]{40}$"
-            },
-            "tokenOut": {
-              "type": "string",
-              "pattern": "^0x[0-9a-fA-F]{40}$"
-            },
-            "amountInUnits": {
-              "type": "string",
-              "pattern": "^[1-9][0-9]{0,38}$"
-            },
-            "minimumAmountOutUnits": {
-              "type": "string",
-              "pattern": "^[1-9][0-9]{0,38}$"
-            },
-            "deadline": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "witnessHash": {
-              "type": "string",
-              "pattern": "^0x[0-9a-fA-F]{64}$"
-            },
-            "permit2Digest": {
-              "type": "string",
-              "pattern": "^0x[0-9a-fA-F]{64}$"
-            },
-            "safeMessageDigest": {
-              "type": "string",
-              "pattern": "^0x[0-9a-fA-F]{64}$"
-            },
-            "cosignerDigest": {
-              "type": "string",
-              "pattern": "^0x[0-9a-fA-F]{64}$"
-            },
-            "fee": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": [
-                "policy",
-                "token",
-                "recipient",
-                "basisPoints",
-                "minimumAmountUnits",
-                "quotedStartAmountUnits"
-              ],
-              "properties": {
-                "policy": {
-                  "enum": ["uniswapx_output_fee_v1"]
-                },
-                "token": {
-                  "type": "string",
-                  "pattern": "^0x[0-9a-fA-F]{40}$"
-                },
-                "recipient": {
-                  "type": "string",
-                  "pattern": "^0x[0-9a-fA-F]{40}$"
-                },
-                "basisPoints": {
-                  "type": "integer",
-                  "minimum": 1,
-                  "maximum": 500
-                },
-                "minimumAmountUnits": {
-                  "type": "string",
-                  "pattern": "^[1-9][0-9]{0,38}$"
-                },
-                "quotedStartAmountUnits": {
-                  "type": "string",
-                  "pattern": "^[1-9][0-9]{0,38}$"
-                }
-              }
-            }
-          }
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "profile",
+        "swapper",
+        "nonce",
+        "tokenIn",
+        "tokenOut",
+        "amountInUnits",
+        "minimumAmountOutUnits",
+        "deadline",
+        "fee",
+        "witnessHash",
+        "permit2Digest",
+        "safeMessageDigest",
+        "cosignerDigest"
+      ],
+      "properties": {
+        "profile": {
+          "enum": ["uniswapx-v3-order-v1"]
         },
-        {
+        "swapper": {
+          "type": "string",
+          "pattern": "^0x[0-9a-fA-F]{40}$"
+        },
+        "recipient": {
+          "type": "string",
+          "pattern": "^0x[0-9a-fA-F]{40}$"
+        },
+        "nonce": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]{0,77})$"
+        },
+        "tokenIn": {
+          "type": "string",
+          "pattern": "^0x[0-9a-fA-F]{40}$"
+        },
+        "tokenOut": {
+          "type": "string",
+          "pattern": "^0x[0-9a-fA-F]{40}$"
+        },
+        "amountInUnits": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,38}$"
+        },
+        "minimumAmountOutUnits": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,38}$"
+        },
+        "deadline": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "witnessHash": {
+          "type": "string",
+          "pattern": "^0x[0-9a-fA-F]{64}$"
+        },
+        "permit2Digest": {
+          "type": "string",
+          "pattern": "^0x[0-9a-fA-F]{64}$"
+        },
+        "safeMessageDigest": {
+          "type": "string",
+          "pattern": "^0x[0-9a-fA-F]{64}$"
+        },
+        "cosignerDigest": {
+          "type": "string",
+          "pattern": "^0x[0-9a-fA-F]{64}$"
+        },
+        "fee": {
           "type": "object",
           "additionalProperties": false,
           "required": [
-            "profile",
-            "swapper",
-            "nonce",
-            "tokenIn",
-            "tokenOut",
-            "amountInUnits",
-            "minimumAmountOutUnits",
-            "deadline",
-            "fee",
-            "settlement",
-            "witnessHash",
-            "permit2Digest",
-            "safeMessageDigest",
-            "cosignerDigest"
+            "policy",
+            "token",
+            "recipient",
+            "basisPoints",
+            "minimumAmountUnits",
+            "quotedStartAmountUnits"
           ],
           "properties": {
-            "profile": {
-              "enum": ["uniswapx-v3-atomic-input-fee-v1"]
+            "policy": {
+              "enum": ["uniswapx_output_fee_v1"]
             },
-            "swapper": {
+            "token": {
               "type": "string",
               "pattern": "^0x[0-9a-fA-F]{40}$"
             },
@@ -6319,91 +5900,22 @@ Success response schema:
               "type": "string",
               "pattern": "^0x[0-9a-fA-F]{40}$"
             },
-            "nonce": {
-              "type": "string",
-              "pattern": "^(0|[1-9][0-9]{0,77})$"
-            },
-            "tokenIn": {
-              "type": "string",
-              "pattern": "^0x[0-9a-fA-F]{40}$"
-            },
-            "tokenOut": {
-              "type": "string",
-              "pattern": "^0x[0-9a-fA-F]{40}$"
-            },
-            "amountInUnits": {
-              "type": "string",
-              "pattern": "^[1-9][0-9]{0,38}$"
-            },
-            "minimumAmountOutUnits": {
-              "type": "string",
-              "pattern": "^[1-9][0-9]{0,38}$"
-            },
-            "deadline": {
+            "basisPoints": {
               "type": "integer",
-              "minimum": 1
+              "minimum": 1,
+              "maximum": 500
             },
-            "witnessHash": {
+            "minimumAmountUnits": {
               "type": "string",
-              "pattern": "^0x[0-9a-fA-F]{64}$"
+              "pattern": "^[1-9][0-9]{0,38}$"
             },
-            "permit2Digest": {
+            "quotedStartAmountUnits": {
               "type": "string",
-              "pattern": "^0x[0-9a-fA-F]{64}$"
-            },
-            "safeMessageDigest": {
-              "type": "string",
-              "pattern": "^0x[0-9a-fA-F]{64}$"
-            },
-            "cosignerDigest": {
-              "type": "string",
-              "pattern": "^0x[0-9a-fA-F]{64}$"
-            },
-            "fee": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["policy", "token", "recipient", "amountUnits"],
-              "properties": {
-                "policy": {
-                  "enum": ["uniswapx_fixed_input_fee_v1"]
-                },
-                "token": {
-                  "type": "string",
-                  "pattern": "^0x[0-9a-fA-F]{40}$"
-                },
-                "recipient": {
-                  "type": "string",
-                  "pattern": "^0x[0-9a-fA-F]{40}$"
-                },
-                "amountUnits": {
-                  "type": "string",
-                  "pattern": "^[1-9][0-9]{0,38}$"
-                }
-              }
-            },
-            "settlement": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["filler", "routeHash", "encodedRoute"],
-              "properties": {
-                "filler": {
-                  "type": "string",
-                  "pattern": "^0x[0-9a-fA-F]{40}$"
-                },
-                "routeHash": {
-                  "type": "string",
-                  "pattern": "^0x[0-9a-fA-F]{64}$"
-                },
-                "encodedRoute": {
-                  "type": "string",
-                  "pattern": "^0x[0-9a-fA-F]+$",
-                  "maxLength": 16386
-                }
-              }
+              "pattern": "^[1-9][0-9]{0,38}$"
             }
           }
         }
-      ]
+      }
     },
     "approval_calls": {
       "type": "array",
