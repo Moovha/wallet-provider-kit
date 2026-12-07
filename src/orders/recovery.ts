@@ -221,7 +221,9 @@ export async function recoverUniswapXFill(
       }
       endBlock = last;
     }
-    if (endBlock - startBlock > 1024) throw new Error();
+    // A supported 600-second order can exceed 1,024 subsecond blocks.
+    // Bound RPC work without truncating the supported order lifetime.
+    if (endBlock - startBlock > 10000) throw new Error();
     const logs =
       endBlock < startBlock
         ? []

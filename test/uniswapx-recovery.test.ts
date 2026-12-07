@@ -331,3 +331,30 @@ it('attributes a shared recipient to the target fill window in a batched settlem
     verifyOrderFillReceipt(value.review, value.receipt)?.outputAmountUnits,
   ).toBe('990000');
 });
+
+it('safely expires a subsecond-block order spanning more than 1,024 blocks', async () => {
+  const f = fixture();
+  f.state.logs = [];
+  f.state.safeNumber = 1602;
+  f.state.safeTime = f.review.deadline + 1;
+  expect(
+    await recoverUniswapXFill(f.rpc, f.review, 100, genesisHash),
+  ).toMatchObject({ state: 'expired' });
+  f.state.bitmap = 1n << (BigInt(f.review.nonce) & 255n);
+  expect(await recoverUniswapXFill(f.rpc, f.review, 100, genesisHash)).toEqual({
+    state: 'needs_review',
+  });
+});
+it('bounds recovery to a 10,000-block span', async () => {
+  const f = fixture();
+  f.state.logs = [];
+  f.state.safeTime = f.review.deadline + 1;
+  f.state.safeNumber = 10101;
+  expect(
+    await recoverUniswapXFill(f.rpc, f.review, 100, genesisHash),
+  ).toMatchObject({ state: 'expired' });
+  f.state.safeNumber = 10102;
+  await expect(
+    recoverUniswapXFill(f.rpc, f.review, 100, genesisHash),
+  ).rejects.toThrow('wallet_provider_unavailable');
+});

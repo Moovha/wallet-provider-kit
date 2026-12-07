@@ -307,3 +307,124 @@ it('keeps one lifetime input budget across different transfer recipients', async
   expect(f.state.signs).toBe(1);
   expect(f.state.posts).toBe(1);
 });
+
+describe('complete order RPC proof failover', () => {
+  it('restarts verification on a healthy endpoint after code reads are throttled, with one signature and POST', async () => {
+    const f = await fixture();
+    vi.mocked(f.runtime.rpcEndpoints).mockResolvedValue([
+      'https://limited.example.test',
+      'https://healthy.example.test',
+    ]);
+    const send = f.send.getMockImplementation()!;
+    f.send.mockImplementation(async (url, init) => {
+      if (
+        String(url) === 'https://limited.example.test' &&
+        JSON.parse(String(init?.body)).method === 'eth_getCode'
+      )
+        return new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            error: { code: -32005, message: 'rate limit' },
+          }),
+          { status: 429 },
+        );
+      return send(url, init);
+    });
+    const result = await f.service.submit(f.context, f.accountId, f.quote());
+    expect(result.status).toBe('open');
+    expect(f.state.signs).toBe(1);
+    expect(f.state.posts).toBe(1);
+    const healthyMethods = f.send.mock.calls
+      .filter(([url]) => String(url) === 'https://healthy.example.test')
+      .map(([, init]) => JSON.parse(String(init?.body)).method);
+    expect(healthyMethods).toContain('eth_chainId');
+    expect(healthyMethods).toContain('eth_getBlockByNumber');
+    expect(healthyMethods).toContain('eth_getCode');
+  });
+  it('does not retry a failed contract proof on another endpoint', async () => {
+    const f = await fixture();
+    vi.mocked(f.runtime.rpcEndpoints).mockResolvedValue([
+      'https://invalid-proof.example.test',
+      'https://healthy-proof.example.test',
+    ]);
+    const send = f.send.getMockImplementation()!;
+    f.send.mockImplementation(async (url, init) => {
+      if (
+        String(url) === 'https://invalid-proof.example.test' &&
+        JSON.parse(String(init?.body)).method === 'eth_getCode'
+      )
+        return new Response(
+          JSON.stringify({ jsonrpc: '2.0', id: 1, result: '0x6000' }),
+        );
+      return send(url, init);
+    });
+    await expect(
+      f.service.submit(f.context, f.accountId, f.quote()),
+    ).rejects.toThrow('wallet_authorization_denied');
+    expect(
+      f.send.mock.calls.some(
+        ([url]) => String(url) === 'https://healthy-proof.example.test',
+      ),
+    ).toBe(false);
+    expect(f.state.signs).toBe(0);
+    expect(f.state.posts).toBe(0);
+  });
+  it('fails closed if every registered endpoint is throttled', async () => {
+    const f = await fixture();
+    vi.mocked(f.runtime.rpcEndpoints).mockResolvedValue([
+      'https://limited-one.example.test',
+      'https://limited-two.example.test',
+    ]);
+    f.send.mockImplementation(
+      async () =>
+        new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            error: { code: -32005, message: 'rate limit' },
+          }),
+          { status: 429 },
+        ),
+    );
+    await expect(
+      f.service.submit(f.context, f.accountId, f.quote()),
+    ).rejects.toThrow('wallet_provider_unavailable');
+    expect(f.state.signs).toBe(0);
+    expect(f.state.posts).toBe(0);
+  });
+  it('retries chain observation without signing or posting again', async () => {
+    const f = await fixture();
+    const order = await f.service.submit(f.context, f.accountId, f.quote());
+    vi.mocked(f.runtime.rpcEndpoints).mockResolvedValue([
+      'https://recovery-limited.example.test',
+      'https://recovery-healthy.example.test',
+    ]);
+    const send = f.send.getMockImplementation()!;
+    f.send.mockImplementation(async (url, init) => {
+      if (String(url) === 'https://recovery-limited.example.test')
+        return new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            error: { code: -32005, message: 'rate limit' },
+          }),
+          { status: 429 },
+        );
+      return send(url, init);
+    });
+    const result = await f.service.read(
+      f.context.principal,
+      f.accountId,
+      order.order_id,
+    );
+    expect(result.code).toBeUndefined();
+    expect(
+      f.send.mock.calls.some(
+        ([url]) => String(url) === 'https://recovery-healthy.example.test',
+      ),
+    ).toBe(true);
+    expect(f.state.signs).toBe(1);
+    expect(f.state.posts).toBe(1);
+  });
+});

@@ -54,6 +54,7 @@ import {
 } from '../execution/approved-calls.js';
 import type { SafeWalletAccount } from '../sponsorship/safe-wallet.js';
 import { RpcReader } from '../execution/chain.js';
+import { RpcEndpointPool } from '../execution/rpc-pool.js';
 import { createJournaledWalletProvider } from '../providers/journaled.js';
 import {
   reviewUniswapXV3Order,
@@ -307,21 +308,23 @@ export class UniswapXOrderService {
       },
     );
   }
-  private async reader(applicationId: string, readOnlyRecovery = false) {
-    let endpoint: string;
+  /** Retry complete read proofs; signing and public order dispatch stay outside. */
+  private async withReader<T>(
+    applicationId: string,
+    work: (reader: RpcReader) => Promise<T>,
+    readOnlyRecovery = false,
+  ): Promise<T> {
+    let endpoints: string[];
     try {
-      endpoint = (await this.resources.rpcEndpoints(applicationId))[0];
+      endpoints = await this.resources.rpcEndpoints(applicationId);
     } catch {
       if (!readOnlyRecovery)
         throw new WalletProviderError('wallet_provider_unavailable');
-      endpoint = 'https://mainnet.base.org';
+      endpoints = ['https://mainnet.base.org'];
     }
-    return new RpcReader(
-      endpoint,
-      this.options.fetch ?? fetch,
-      2,
-      true,
-      'endpoint-failover',
+    const request = this.options.fetch ?? fetch;
+    return new RpcEndpointPool(endpoints, request).run((endpoint) =>
+      work(new RpcReader(endpoint, request, 2, true, 'endpoint-failover')),
     );
   }
   private async pin(reader: RpcReader, pin: PinnedContract, block: unknown) {
@@ -352,147 +355,153 @@ export class UniswapXOrderService {
     accountId: string,
     review: UniswapXOrderReview,
   ) {
-    const wallet = await this.current(
-      principal,
-      accountId,
-      (_state, _grant, wallet) => structuredClone(wallet),
-    );
     const applicationId = runtimeApplicationId(
       principal.issuer,
       principal.clientId,
     );
-    const reader = await this.reader(applicationId);
-    if ((await reader.call('eth_chainId', [])) !== '0x2105') deny();
-    const genesis = (await reader.call('eth_getBlockByNumber', [
-      '0x0',
-      false,
-    ])) as { hash: string };
-    if (genesis.hash !== this.options.genesisHash) deny();
-    const raw = (await reader.call('eth_getBlockByNumber', [
-      'latest',
-      false,
-    ])) as { hash: string; number: string; timestamp: string };
-    const snapshot: OrderSnapshot = {
-      hash: raw.hash,
-      number: Number(BigInt(raw.number)),
-      timestamp: Number(BigInt(raw.timestamp)),
-    };
-    const block = { blockHash: snapshot.hash, requireCanonical: true };
-    const route =
-      this.policy.routes.find(
-        (route) =>
-          same(route.tokenIn.address, review.tokenIn) &&
-          same(route.tokenOut.address, review.tokenOut),
-      ) ?? deny();
-    await Promise.all([
-      this.pin(reader, wallet.binding, block),
-      this.pin(reader, wallet.binding.singleton, block),
-      this.pin(reader, this.options.module, block),
-      this.pin(
-        reader,
-        { address: baseDutchV3Reactor, codeHash: this.policy.reactorCodeHash },
-        block,
-      ),
-      this.pin(
-        reader,
-        {
-          address: uniswapXPermit2,
-          codeHash:
-            '0xa67739abc3ede9dbdc0491636c67d6a14ac07fab9030c3f509b1eb7b11dff8ed',
-        },
-        block,
-      ),
-      this.pin(reader, route.tokenIn, block),
-      this.pin(reader, route.tokenOut, block),
-    ]);
-    const call = async (
-      abi: Interface,
-      to: string,
-      method: string,
-      args: unknown[] = [],
-    ) =>
-      abi.decodeFunctionResult(
-        method,
-        String(
-          await reader.call('eth_call', [
-            { to, data: abi.encodeFunctionData(method, args) },
-            block,
-          ]),
-        ),
+    return this.withReader(applicationId, async (reader) => {
+      const wallet = await this.current(
+        principal,
+        accountId,
+        (_state, _grant, wallet) => structuredClone(wallet),
       );
-    const [
-      version,
-      singleton,
-      owners,
-      threshold,
-      handler,
-      guard,
-      balance,
-      allowance,
-      nonce,
-    ] = await Promise.all([
-      call(safeAbi, wallet.binding.address, 'VERSION'),
-      call(safeAbi, wallet.binding.address, 'masterCopy'),
-      call(safeAbi, wallet.binding.address, 'getOwners'),
-      call(safeAbi, wallet.binding.address, 'getThreshold'),
-      reader.call('eth_getStorageAt', [
-        wallet.binding.address,
-        keccak256(new TextEncoder().encode('fallback_manager.handler.address')),
-        block,
-      ]),
-      reader.call('eth_getStorageAt', [
-        wallet.binding.address,
-        keccak256(new TextEncoder().encode('guard_manager.guard.address')),
-        block,
-      ]),
-      call(tokenAbi, review.tokenIn, 'balanceOf', [wallet.binding.address]),
-      call(tokenAbi, review.tokenIn, 'allowance', [
-        wallet.binding.address,
-        uniswapXPermit2,
-      ]),
-      call(permitAbi, uniswapXPermit2, 'nonceBitmap', [
-        wallet.binding.address,
-        BigInt(review.nonce) >> 8n,
-      ]),
-    ]);
-    if (
-      version[0] !== '1.4.1' ||
-      !same(singleton[0], wallet.binding.singleton.address) ||
-      threshold[0] !== 1n ||
-      owners[0].length !== 1 ||
-      !same(owners[0][0], wallet.signer.address) ||
-      String(handler).toLowerCase() !==
-        '0x' +
-          '0'.repeat(24) +
-          this.options.module.address.slice(2).toLowerCase() ||
-      String(guard) !== '0x' + '0'.repeat(64) ||
-      balance[0] < BigInt(review.amountInUnits) ||
-      (nonce[0] & (1n << (BigInt(review.nonce) & 255n))) !== 0n
-    )
-      deny();
-    const price =
-      this.policy.pricePolicy.profile === 'solver-twap-benchmark-v1'
-        ? await assessSolverTwap(
-            reader,
-            this.policy.pricePolicy as SolverTwapPolicy,
-            review,
-            snapshot,
-          )
-        : await assessApplicationPrice(
-            this.options.pricePolicyAdapter,
-            this.policy.pricePolicy,
-            review,
-          );
-    const latest = (await reader.call('eth_getBlockByNumber', [
-      '0x' + snapshot.number.toString(16),
-      false,
-    ])) as { hash: string };
-    if (
-      latest.hash !== snapshot.hash ||
-      snapshot.timestamp < Math.floor(Date.now() / 1000) - 30
-    )
-      deny();
-    return { reader, snapshot, price, allowance: allowance[0] as bigint };
+      if ((await reader.call('eth_chainId', [])) !== '0x2105') deny();
+      const genesis = (await reader.call('eth_getBlockByNumber', [
+        '0x0',
+        false,
+      ])) as { hash: string };
+      if (genesis.hash !== this.options.genesisHash) deny();
+      const raw = (await reader.call('eth_getBlockByNumber', [
+        'latest',
+        false,
+      ])) as { hash: string; number: string; timestamp: string };
+      const snapshot: OrderSnapshot = {
+        hash: raw.hash,
+        number: Number(BigInt(raw.number)),
+        timestamp: Number(BigInt(raw.timestamp)),
+      };
+      const block = { blockHash: snapshot.hash, requireCanonical: true };
+      const route =
+        this.policy.routes.find(
+          (route) =>
+            same(route.tokenIn.address, review.tokenIn) &&
+            same(route.tokenOut.address, review.tokenOut),
+        ) ?? deny();
+      await Promise.all([
+        this.pin(reader, wallet.binding, block),
+        this.pin(reader, wallet.binding.singleton, block),
+        this.pin(reader, this.options.module, block),
+        this.pin(
+          reader,
+          {
+            address: baseDutchV3Reactor,
+            codeHash: this.policy.reactorCodeHash,
+          },
+          block,
+        ),
+        this.pin(
+          reader,
+          {
+            address: uniswapXPermit2,
+            codeHash:
+              '0xa67739abc3ede9dbdc0491636c67d6a14ac07fab9030c3f509b1eb7b11dff8ed',
+          },
+          block,
+        ),
+        this.pin(reader, route.tokenIn, block),
+        this.pin(reader, route.tokenOut, block),
+      ]);
+      const call = async (
+        abi: Interface,
+        to: string,
+        method: string,
+        args: unknown[] = [],
+      ) =>
+        abi.decodeFunctionResult(
+          method,
+          String(
+            await reader.call('eth_call', [
+              { to, data: abi.encodeFunctionData(method, args) },
+              block,
+            ]),
+          ),
+        );
+      const [
+        version,
+        singleton,
+        owners,
+        threshold,
+        handler,
+        guard,
+        balance,
+        allowance,
+        nonce,
+      ] = await Promise.all([
+        call(safeAbi, wallet.binding.address, 'VERSION'),
+        call(safeAbi, wallet.binding.address, 'masterCopy'),
+        call(safeAbi, wallet.binding.address, 'getOwners'),
+        call(safeAbi, wallet.binding.address, 'getThreshold'),
+        reader.call('eth_getStorageAt', [
+          wallet.binding.address,
+          keccak256(
+            new TextEncoder().encode('fallback_manager.handler.address'),
+          ),
+          block,
+        ]),
+        reader.call('eth_getStorageAt', [
+          wallet.binding.address,
+          keccak256(new TextEncoder().encode('guard_manager.guard.address')),
+          block,
+        ]),
+        call(tokenAbi, review.tokenIn, 'balanceOf', [wallet.binding.address]),
+        call(tokenAbi, review.tokenIn, 'allowance', [
+          wallet.binding.address,
+          uniswapXPermit2,
+        ]),
+        call(permitAbi, uniswapXPermit2, 'nonceBitmap', [
+          wallet.binding.address,
+          BigInt(review.nonce) >> 8n,
+        ]),
+      ]);
+      if (
+        version[0] !== '1.4.1' ||
+        !same(singleton[0], wallet.binding.singleton.address) ||
+        threshold[0] !== 1n ||
+        owners[0].length !== 1 ||
+        !same(owners[0][0], wallet.signer.address) ||
+        String(handler).toLowerCase() !==
+          '0x' +
+            '0'.repeat(24) +
+            this.options.module.address.slice(2).toLowerCase() ||
+        String(guard) !== '0x' + '0'.repeat(64) ||
+        balance[0] < BigInt(review.amountInUnits) ||
+        (nonce[0] & (1n << (BigInt(review.nonce) & 255n))) !== 0n
+      )
+        deny();
+      const price =
+        this.policy.pricePolicy.profile === 'solver-twap-benchmark-v1'
+          ? await assessSolverTwap(
+              reader,
+              this.policy.pricePolicy as SolverTwapPolicy,
+              review,
+              snapshot,
+            )
+          : await assessApplicationPrice(
+              this.options.pricePolicyAdapter,
+              this.policy.pricePolicy,
+              review,
+            );
+      const latest = (await reader.call('eth_getBlockByNumber', [
+        '0x' + snapshot.number.toString(16),
+        false,
+      ])) as { hash: string };
+      if (
+        latest.hash !== snapshot.hash ||
+        snapshot.timestamp < Math.floor(Date.now() / 1000) - 30
+      )
+        deny();
+      return { reader, snapshot, price, allowance: allowance[0] as bigint };
+    });
   }
   private quote(input: Record<string, unknown>) {
     const allowed = [
@@ -941,116 +950,122 @@ export class UniswapXOrderService {
       return;
     let canonicalityLost = false;
     try {
-      const reader = await this.reader(record.plan.applicationId, true);
-      const previousEffect = record.fill ?? record.cancellation;
-      if (previousEffect) {
-        const canonical = (await reader.call('eth_getBlockByNumber', [
-          '0x' + previousEffect.blockNumber.toString(16),
-          false,
-        ])) as { hash: string };
-        if (canonical.hash !== previousEffect.blockHash) {
-          canonicalityLost = true;
-          throw new Error();
-        }
-      }
-      const proof = await recoverUniswapXFill(
-        reader,
-        record.plan.review,
-        record.plan.startBlock,
-        this.options.genesisHash,
-      );
-      let chainFinalized = false;
-      try {
-        const finalized = (await reader.call('eth_getBlockByNumber', [
-          'finalized',
-          false,
-        ])) as { number: string; timestamp: string };
-        if (proof.state === 'filled')
-          chainFinalized =
-            Number(BigInt(finalized.number)) >= proof.proof.blockNumber;
-        if (proof.state === 'cancelled')
-          chainFinalized =
-            Number(BigInt(finalized.number)) >= proof.blockNumber;
-        if (proof.state === 'expired')
-          chainFinalized =
-            Number(BigInt(finalized.timestamp)) > record.plan.review.deadline;
-      } catch {
-        chainFinalized = false;
-      }
-      const checkpoint =
-        proof.state === 'filled'
-          ? { number: proof.proof.blockNumber, hash: proof.proof.blockHash }
-          : proof.state === 'expired' || proof.state === 'cancelled'
-            ? proof.checkpoint
-            : undefined;
-      if (checkpoint) {
-        const checked = (await reader.call('eth_getBlockByNumber', [
-          '0x' + checkpoint.number.toString(16),
-          false,
-        ])) as { hash: string };
-        if (checked.hash !== checkpoint.hash) {
-          canonicalityLost = true;
-          throw new Error();
-        }
-      }
-      if (proof.state === 'filled') {
-        const route =
-          record.plan.policy.routes.find(
-            (route) =>
-              same(route.tokenIn.address, record.plan.review.tokenIn) &&
-              same(route.tokenOut.address, record.plan.review.tokenOut),
-          ) ?? deny();
-        const block = {
-          blockHash: proof.proof.blockHash,
-          requireCanonical: true,
-        };
-        await Promise.all([
-          this.pin(reader, route.tokenIn, block),
-          this.pin(reader, route.tokenOut, block),
-          this.pin(
+      await this.withReader(
+        record.plan.applicationId,
+        async (reader) => {
+          const previousEffect = record.fill ?? record.cancellation;
+          if (previousEffect) {
+            const canonical = (await reader.call('eth_getBlockByNumber', [
+              '0x' + previousEffect.blockNumber.toString(16),
+              false,
+            ])) as { hash: string };
+            if (canonical.hash !== previousEffect.blockHash) {
+              canonicalityLost = true;
+              throw new Error();
+            }
+          }
+          const proof = await recoverUniswapXFill(
             reader,
-            {
-              address: baseDutchV3Reactor,
-              codeHash: record.plan.policy.reactorCodeHash,
-            },
-            block,
-          ),
-        ]);
-      }
-      await this.onboarding.store.transaction((state) => {
-        const saved = getRecord(state, 'uniswapXOrders', record.plan.id);
-        if (!saved || saved.chainFinalized) return;
-        if (proof.state === 'filled') {
-          saved.state = 'succeeded';
-          saved.fill = proof.proof;
-          saved.chainFinalized = chainFinalized;
-          delete saved.code;
-        } else if (proof.state === 'cancelled' && !saved.fill) {
-          saved.state = 'cancelled';
-          saved.cancellation = {
-            transactionHash: proof.transactionHash,
-            blockNumber: proof.blockNumber,
-            blockHash: proof.blockHash,
-          };
-          saved.chainFinalized = chainFinalized;
-          delete saved.code;
-        } else if (proof.state === 'expired' && !saved.fill) {
-          saved.state = 'expired';
-          saved.chainFinalized = chainFinalized;
-          delete saved.code;
-        } else if (
-          proof.state === 'pending' &&
-          !saved.fill &&
-          saved.state !== 'expired' &&
-          saved.state !== 'cancelled'
-        )
-          return;
-        else {
-          saved.state = 'needs_review';
-          saved.chainFinalized = false;
-          saved.code = 'unexpected_effect';
-        }
-      });
+            record.plan.review,
+            record.plan.startBlock,
+            this.options.genesisHash,
+          );
+          let chainFinalized = false;
+          try {
+            const finalized = (await reader.call('eth_getBlockByNumber', [
+              'finalized',
+              false,
+            ])) as { number: string; timestamp: string };
+            if (proof.state === 'filled')
+              chainFinalized =
+                Number(BigInt(finalized.number)) >= proof.proof.blockNumber;
+            if (proof.state === 'cancelled')
+              chainFinalized =
+                Number(BigInt(finalized.number)) >= proof.blockNumber;
+            if (proof.state === 'expired')
+              chainFinalized =
+                Number(BigInt(finalized.timestamp)) >
+                record.plan.review.deadline;
+          } catch {
+            chainFinalized = false;
+          }
+          const checkpoint =
+            proof.state === 'filled'
+              ? { number: proof.proof.blockNumber, hash: proof.proof.blockHash }
+              : proof.state === 'expired' || proof.state === 'cancelled'
+                ? proof.checkpoint
+                : undefined;
+          if (checkpoint) {
+            const checked = (await reader.call('eth_getBlockByNumber', [
+              '0x' + checkpoint.number.toString(16),
+              false,
+            ])) as { hash: string };
+            if (checked.hash !== checkpoint.hash) {
+              canonicalityLost = true;
+              throw new Error();
+            }
+          }
+          if (proof.state === 'filled') {
+            const route =
+              record.plan.policy.routes.find(
+                (route) =>
+                  same(route.tokenIn.address, record.plan.review.tokenIn) &&
+                  same(route.tokenOut.address, record.plan.review.tokenOut),
+              ) ?? deny();
+            const block = {
+              blockHash: proof.proof.blockHash,
+              requireCanonical: true,
+            };
+            await Promise.all([
+              this.pin(reader, route.tokenIn, block),
+              this.pin(reader, route.tokenOut, block),
+              this.pin(
+                reader,
+                {
+                  address: baseDutchV3Reactor,
+                  codeHash: record.plan.policy.reactorCodeHash,
+                },
+                block,
+              ),
+            ]);
+          }
+          await this.onboarding.store.transaction((state) => {
+            const saved = getRecord(state, 'uniswapXOrders', record.plan.id);
+            if (!saved || saved.chainFinalized) return;
+            if (proof.state === 'filled') {
+              saved.state = 'succeeded';
+              saved.fill = proof.proof;
+              saved.chainFinalized = chainFinalized;
+              delete saved.code;
+            } else if (proof.state === 'cancelled' && !saved.fill) {
+              saved.state = 'cancelled';
+              saved.cancellation = {
+                transactionHash: proof.transactionHash,
+                blockNumber: proof.blockNumber,
+                blockHash: proof.blockHash,
+              };
+              saved.chainFinalized = chainFinalized;
+              delete saved.code;
+            } else if (proof.state === 'expired' && !saved.fill) {
+              saved.state = 'expired';
+              saved.chainFinalized = chainFinalized;
+              delete saved.code;
+            } else if (
+              proof.state === 'pending' &&
+              !saved.fill &&
+              saved.state !== 'expired' &&
+              saved.state !== 'cancelled'
+            )
+              return;
+            else {
+              saved.state = 'needs_review';
+              saved.chainFinalized = false;
+              saved.code = 'unexpected_effect';
+            }
+          });
+        },
+        true,
+      );
     } catch {
       await this.onboarding.store.transaction((state) => {
         const saved = getRecord(state, 'uniswapXOrders', record.plan.id);

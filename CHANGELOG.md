@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Retry complete UniswapX verification and recovery proofs on another registered
+  RPC when the selected endpoint is unavailable. Signing and public order posting
+  remain outside read retries; policy and contract-proof failures stay closed.
+- Recover supported subsecond-block orders across a bounded 10,000-block span,
+  preserving canonical receipt, safe-expiry and unused-nonce checks.
+
 - Scope Safe transaction nonce conflicts to the chain and EntryPoint contract.
   Retain legacy signing-domain evidence and duplicate protection across upgrades
   and restarts without rewriting historical transactions.
