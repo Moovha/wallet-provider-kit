@@ -100,7 +100,7 @@ import type {
   WalletSigningProvider,
 } from '../domain/signing.js';
 import { WalletProviderError } from '../domain/signing.js';
-import { deny, fingerprint, invalid, uuid } from '../onboarding/policy.js';
+import { deny, fingerprint, invalid } from '../onboarding/policy.js';
 import type { ProviderState } from '../onboarding/types.js';
 import type { OnboardingService } from '../onboarding/service.js';
 import type {
@@ -966,7 +966,6 @@ export class SafeWalletRuntime {
             ? this.setupTransactions(state, applicationId)
             : []
           )
-            .filter((t) => !t.purpose.startsWith('order-settlement-'))
             .slice(-20)
             .map((t) => ({
               step:
@@ -1001,47 +1000,6 @@ export class SafeWalletRuntime {
       };
     });
   }
-  /** Internal application-order execution. The host pins the destination and retains authority checks. */
-  async executeOrderSettlement(input: {
-    applicationId: string;
-    orderId: string;
-    data: string;
-    beforeEffect: () => Promise<void>;
-  }): Promise<void> {
-    const configured = this.config.uniswapXOrders;
-    if (
-      !configured?.enabled ||
-      !this.config.activation.enabled ||
-      configured.policy.profile !== 'application-order-v1' ||
-      !uuid.test(input.orderId) ||
-      !/^0x(?:[a-fA-F0-9]{2})+$/.test(input.data) ||
-      input.data.length > 131074
-    )
-      deny();
-    const policy = configured.policy;
-    const check = async () => {
-      if (!configured.enabled || !this.config.activation.enabled) deny();
-      await input.beforeEffect();
-    };
-    await check();
-    const sent = await this.send(
-      input.applicationId,
-      'order-settlement-' + input.orderId,
-      { to: policy.settlement.target.address, data: input.data, value: '0' },
-      check,
-      policy.settlement.maximumCostWei,
-    );
-    const latest = await this.readCurrentInfrastructure(
-      input.applicationId,
-      (_record, state) =>
-        this.setupTransactions(state, input.applicationId).find(
-          (t) => t.id === sent.id,
-        ),
-    );
-    if (!latest || latest.reverted)
-      throw new WalletProviderError('wallet_provider_rejected');
-  }
-
   private refillLimit(
     infrastructure: SafeWalletInfrastructure,
     balanceFunded: boolean,
@@ -1072,7 +1030,6 @@ export class SafeWalletRuntime {
     transaction: { to?: string; data?: string; value: string },
     beforeEffect?: () => Promise<void>,
     prepared?: SetupPreparation,
-    maximumCostWei?: string,
   ) {
     await this.agreement(applicationId);
     const reader = await this.reader(applicationId),
@@ -1080,12 +1037,6 @@ export class SafeWalletRuntime {
     let infra = await this.currentWithSetup(applicationId),
       retained = infra.transactions.find((t) => t.purpose === purpose);
     if (retained && retained.requestHash !== requestHash) deny();
-    if (
-      retained &&
-      maximumCostWei !== undefined &&
-      BigInt(retained.maximumCostWei) > BigInt(maximumCostWei)
-    )
-      deny();
     if (!retained) {
       const agreement = await this.agreement(applicationId);
       const wallet = new Wallet(this.cipher.open(infra.fundingKey));
@@ -1098,8 +1049,6 @@ export class SafeWalletRuntime {
         gas * BigInt(fees.maxFeePerGas) +
         BigInt(transaction.value) +
         BigInt(sponsorshipGas(agreement).l1FeeReserveWei);
-      if (maximumCostWei !== undefined && reserved > BigInt(maximumCostWei))
-        deny();
       const isRefill =
         purpose.startsWith('paymaster-deposit-') ||
         purpose.startsWith('bundler-working-balance-');
@@ -1332,7 +1281,6 @@ export class SafeWalletRuntime {
     purpose: string,
     transaction: { to?: string; data?: string; value: string },
     beforeEffect?: () => Promise<void>,
-    maximumCostWei?: string,
   ) {
     const reader = await this.reader(applicationId);
     const { fundingAddress, fundingKey, retained } =
@@ -1381,7 +1329,6 @@ export class SafeWalletRuntime {
           transaction,
           beforeEffect,
           prepared,
-          maximumCostWei,
         );
       },
     );
@@ -1413,9 +1360,7 @@ export class SafeWalletRuntime {
       saved.hash,
     ])) as { status: string; blockNumber: string; blockHash: string } | null;
     if (!receipt) return false;
-    const revertedSettlement =
-      receipt.status === '0x0' && saved.purpose.startsWith('order-settlement-');
-    if (receipt.status !== '0x1' && !revertedSettlement) deny();
+    if (receipt.status !== '0x1') deny();
     const block = (await reader.call('eth_getBlockByNumber', [
       receipt.blockNumber,
       false,
@@ -1452,7 +1397,7 @@ export class SafeWalletRuntime {
           value.kind === 'infrastructure_transaction' &&
           value.transactionId === saved.id &&
           evidence === saved.hash &&
-          (receipt.status === '0x1' || revertedSettlement) &&
+          receipt.status === '0x1' &&
           block.hash === receipt.blockHash,
       );
       settled = true;
@@ -1471,7 +1416,6 @@ export class SafeWalletRuntime {
       )
         deny();
       retained.included = true;
-      if (revertedSettlement) retained.reverted = true;
       if (settled) retained.settled = true;
     });
     return true;

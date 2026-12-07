@@ -1,6 +1,6 @@
 import { Interface, keccak256 } from 'ethers';
 import { WalletProviderError } from '../domain/signing.js';
-import type { OrderReview } from './protocol.js';
+import type { UniswapXOrderReview } from './uniswapx-v3.js';
 export interface SolverTwapPolicy {
   profile: 'solver-twap-benchmark-v1';
   pool: { address: string; codeHash: string };
@@ -77,7 +77,7 @@ export function meanTickBounds(
 export async function assessSolverTwap(
   rpc: OrderRpc,
   policy: SolverPricePolicy,
-  review: OrderReview,
+  review: UniswapXOrderReview,
   snapshot: OrderSnapshot,
   now = Math.floor(Date.now() / 1000),
 ) {

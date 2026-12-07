@@ -5152,83 +5152,6 @@ export interface operations {
                              * @enum {unknown}
                              */
                             recipientPolicy?: "self" | "bound-transfer";
-                        } | {
-                            /** @enum {unknown} */
-                            profile: "application-order-v1";
-                            adapter: {
-                                profile: string;
-                                sha256: string;
-                            };
-                            reactorCodeHash: string;
-                            maximumValiditySeconds: number;
-                            pricePolicy: {
-                                /** @enum {unknown} */
-                                profile: "solver-twap-benchmark-v1";
-                                pool: {
-                                    address: string;
-                                    codeHash: string;
-                                };
-                                /** @enum {unknown} */
-                                lookbackSeconds: 1800;
-                                /** @enum {unknown} */
-                                maximumLossBps: 200;
-                                /** @enum {unknown} */
-                                maximumSpotDivergenceBps: 100;
-                            } | ({
-                                profile: string;
-                            } & {
-                                [key: string]: unknown;
-                            });
-                            routes: {
-                                tokenIn: {
-                                    address: string;
-                                    codeHash: string;
-                                    implementation?: {
-                                        address: string;
-                                        codeHash: string;
-                                        /** @enum {unknown} */
-                                        storageLayout?: "eip1967" | "zeppelinos";
-                                    };
-                                };
-                                tokenOut: {
-                                    address: string;
-                                    codeHash: string;
-                                    implementation?: {
-                                        address: string;
-                                        codeHash: string;
-                                        /** @enum {unknown} */
-                                        storageLayout?: "eip1967" | "zeppelinos";
-                                    };
-                                };
-                                maximumInputUnits: string;
-                                maximumLifetimeInputUnits: string;
-                            }[];
-                            rules: {
-                                [key: string]: unknown;
-                            };
-                            settlement: {
-                                target: {
-                                    address: string;
-                                    codeHash: string;
-                                    implementation?: {
-                                        address: string;
-                                        codeHash: string;
-                                        /** @enum {unknown} */
-                                        storageLayout?: "eip1967" | "zeppelinos";
-                                    };
-                                };
-                                pins: {
-                                    address: string;
-                                    codeHash: string;
-                                    implementation?: {
-                                        address: string;
-                                        codeHash: string;
-                                        /** @enum {unknown} */
-                                        storageLayout?: "eip1967" | "zeppelinos";
-                                    };
-                                }[];
-                                maximumCostWei: string;
-                            };
                         };
                         contract_call_terms?: {
                             policy: {
@@ -7725,27 +7648,6 @@ export interface operations {
                                 minimumAmountUnits: string;
                                 quotedStartAmountUnits: string;
                             };
-                        } | {
-                            /** @enum {unknown} */
-                            profile: "application-order-v1";
-                            swapper: string;
-                            recipient?: string;
-                            nonce: string;
-                            tokenIn: string;
-                            tokenOut: string;
-                            amountInUnits: string;
-                            minimumAmountOutUnits: string;
-                            deadline: number;
-                            witnessHash: string;
-                            permit2Digest: string;
-                            safeMessageDigest: string;
-                            cosignerDigest: string;
-                            fee: {
-                                [key: string]: unknown;
-                            };
-                            details: {
-                                [key: string]: unknown;
-                            };
                         };
                         approval_calls?: {
                             to: string;
@@ -8005,27 +7907,6 @@ export interface operations {
                                 basisPoints: number;
                                 minimumAmountUnits: string;
                                 quotedStartAmountUnits: string;
-                            };
-                        } | {
-                            /** @enum {unknown} */
-                            profile: "application-order-v1";
-                            swapper: string;
-                            recipient?: string;
-                            nonce: string;
-                            tokenIn: string;
-                            tokenOut: string;
-                            amountInUnits: string;
-                            minimumAmountOutUnits: string;
-                            deadline: number;
-                            witnessHash: string;
-                            permit2Digest: string;
-                            safeMessageDigest: string;
-                            cosignerDigest: string;
-                            fee: {
-                                [key: string]: unknown;
-                            };
-                            details: {
-                                [key: string]: unknown;
                             };
                         };
                         approval_calls?: {

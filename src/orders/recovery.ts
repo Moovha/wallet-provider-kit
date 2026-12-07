@@ -1,8 +1,10 @@
 import { Interface, zeroPadValue } from 'ethers';
 import { WalletProviderError } from '../domain/signing.js';
-import { baseDutchV3Reactor, uniswapXPermit2 } from './uniswapx-v3.js';
-import type { OrderReview } from './protocol.js';
-import type { InstalledOrderProtocol } from './application-protocol.js';
+import {
+  baseDutchV3Reactor,
+  uniswapXPermit2,
+  type UniswapXOrderReview,
+} from './uniswapx-v3.js';
 import type { OrderRpc } from './price-policy.js';
 const reactor = new Interface([
   'event Fill(bytes32 indexed orderHash,address indexed filler,address indexed swapper,uint256 nonce)',
@@ -66,40 +68,9 @@ export type OrderRecovery =
 /** Uses canonical receipt effects, not a provider's "filled" label or a nonce
  * bit alone. Ambiguous batch attribution is held for review, never reimbursed. */
 export function verifyOrderFillReceipt(
-  review: OrderReview,
+  review: UniswapXOrderReview,
   receipt: Receipt,
-  installed?: InstalledOrderProtocol,
 ): Omit<OrderFillProof, 'safeBlockHash'> | null {
-  if (review.profile === 'application-order-v1') {
-    try {
-      const proof =
-        installed?.protocol.verifyReceipt({
-          review: structuredClone(review),
-          receipt: structuredClone(receipt),
-        }) ?? null;
-      if (
-        !proof ||
-        receipt.status !== '0x1' ||
-        !/^0x[a-fA-F0-9]{64}$/.test(receipt.transactionHash) ||
-        !/^0x[a-fA-F0-9]{64}$/.test(receipt.blockHash) ||
-        proof.transactionHash !== receipt.transactionHash ||
-        proof.blockHash !== receipt.blockHash ||
-        !Number.isSafeInteger(proof.blockNumber) ||
-        proof.blockNumber < 0 ||
-        BigInt(proof.blockNumber) !== BigInt(receipt.blockNumber) ||
-        proof.finality !== 'base-safe' ||
-        proof.inputAmountUnits !== review.amountInUnits ||
-        !/^[1-9][0-9]{0,38}$/.test(proof.outputAmountUnits) ||
-        BigInt(proof.outputAmountUnits) <
-          BigInt(review.minimumAmountOutUnits) ||
-        !/^(0|[1-9][0-9]{0,38})$/.test(proof.feeAmountUnits)
-      )
-        return null;
-      return proof;
-    } catch {
-      return null;
-    }
-  }
   try {
     if (
       receipt.status !== '0x1' ||
@@ -207,10 +178,9 @@ export function verifyOrderFillReceipt(
  * Base settlement level; it is not a claim of Ethereum L1 finalization. */
 export async function recoverUniswapXFill(
   rpc: OrderRpc,
-  review: OrderReview,
+  review: UniswapXOrderReview,
   startBlock: number,
   genesisHash: string,
-  installed?: InstalledOrderProtocol,
 ): Promise<OrderRecovery> {
   try {
     if (!Number.isSafeInteger(startBlock) || startBlock < 0) throw new Error();
@@ -292,7 +262,7 @@ export async function recoverUniswapXFill(
       ])) as Block;
       if (canonical.hash !== receipt.blockHash)
         return { state: 'needs_review' };
-      const proof = verifyOrderFillReceipt(review, receipt, installed);
+      const proof = verifyOrderFillReceipt(review, receipt);
       result = proof
         ? { state: 'filled', proof: { ...proof, safeBlockHash: safe.hash } }
         : { state: 'needs_review' };

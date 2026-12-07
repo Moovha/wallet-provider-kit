@@ -1,4 +1,3 @@
-import { loadApplicationOrderProtocol } from '../orders/application-protocol.js';
 import { transitionMatches } from '../sponsorship/execution-transition.js';
 import { loadOrderPricePolicyAdapter } from '../orders/application-price-policy.js';
 import { readState } from '../onboarding/record-pages.js';
@@ -541,27 +540,6 @@ async function createNetworkContext(
           ),
           {
             policy: config.uniswapXOrders.policy,
-            orderProtocol: await loadApplicationOrderProtocol(
-              config.uniswapXOrders.protocolAdapter,
-              directory,
-            ),
-            recoveryProtocols: (
-              await Promise.all(
-                (config.uniswapXOrders.recoveryProtocolAdapters ?? []).map(
-                  (reference) =>
-                    loadApplicationOrderProtocol(reference, directory),
-                ),
-              )
-            ).filter((installed): installed is NonNullable<typeof installed> =>
-              Boolean(installed),
-            ),
-            ...(config.uniswapXOrders.policy.profile ===
-              'application-order-v1' && safeWallet
-              ? {
-                  settleOrder: (input) =>
-                    safeWallet.executeOrderSettlement(input),
-                }
-              : {}),
             pricePolicyAdapter: await loadOrderPricePolicyAdapter(
               config.uniswapXOrders.pricePolicyAdapter,
               directory,
