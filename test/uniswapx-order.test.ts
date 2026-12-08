@@ -193,3 +193,18 @@ it('does not accept a fee output under a scoped waiver or a globally zero fee po
     /wallet_provider_input/,
   );
 });
+
+it('accepts an explicit zero-fee policy with one recipient output and zero fee amounts', () => {
+  const f = fixture();
+  f.policy.fee.basisPoints = 0;
+  f.order.baseOutputs.pop();
+  const review = reviewUniswapXV3Order(
+    f.encode(),
+    golden.safe,
+    f.policy,
+    f.now,
+  );
+  assert.equal(review.fee.basisPoints, 0);
+  assert.equal(review.fee.minimumAmountUnits, '0');
+  assert.equal(review.fee.quotedStartAmountUnits, '0');
+});

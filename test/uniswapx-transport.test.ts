@@ -18,30 +18,33 @@ it('bounds discovery separately so an unavailable status API does not stall chai
   expect(send).toHaveBeenCalledTimes(1);
   expect(send.mock.calls[0][1]?.method).toBe('GET');
 });
-it('accepts only fixed-endpoint 201 responses and makes no retry on ambiguity', async () => {
-  const send = vi.fn<typeof fetch>(
-    async () =>
-      new Response(JSON.stringify({ orderId: hash, orderStatus: 'filled' }), {
-        status: 201,
-      }),
-  );
-  const transport = new UniswapXTransport(
-    () => 'offline-placeholder-key',
-    send,
-  );
-  expect(await transport.post({}, signature, hash)).toEqual({
-    status: 'filled',
-  });
-  expect(send.mock.calls[0][0]).toBe(
-    'https://trade-api.gateway.uniswap.org/v1/order',
-  );
-  expect(send.mock.calls[0][1]?.redirect).toBe('error');
-  send.mockRejectedValue(new Error('response lost'));
-  await expect(transport.post({}, signature, hash)).rejects.toMatchObject({
-    outcome: 'unknown',
-  });
-  expect(send).toHaveBeenCalledTimes(2);
-});
+it.each([200, 201])(
+  'accepts a validated fixed-endpoint %s response and makes no retry on ambiguity',
+  async (responseStatus) => {
+    const send = vi.fn<typeof fetch>(
+      async () =>
+        new Response(JSON.stringify({ orderId: hash, orderStatus: 'filled' }), {
+          status: responseStatus,
+        }),
+    );
+    const transport = new UniswapXTransport(
+      () => 'offline-placeholder-key',
+      send,
+    );
+    expect(await transport.post({}, signature, hash)).toEqual({
+      status: 'filled',
+    });
+    expect(send.mock.calls[0][0]).toBe(
+      'https://trade-api.gateway.uniswap.org/v1/order',
+    );
+    expect(send.mock.calls[0][1]?.redirect).toBe('error');
+    send.mockRejectedValue(new Error('response lost'));
+    await expect(transport.post({}, signature, hash)).rejects.toMatchObject({
+      outcome: 'unknown',
+    });
+    expect(send).toHaveBeenCalledTimes(2);
+  },
+);
 it('bounds a transport that ignores abort', async () => {
   vi.useFakeTimers();
   const send = vi.fn<typeof fetch>(() => new Promise(() => {}));
@@ -122,3 +125,29 @@ it('retains HTTP status for non-JSON errors and distinguishes lost responses fro
     ),
   ).rejects.toMatchObject({ diagnostic: { reason: 'transport' } });
 });
+
+it.each([200, 201, 202, 204])(
+  'never accepts an unbound or malformed %s response as submission',
+  async (httpStatus) => {
+    const send = vi.fn<typeof fetch>(
+      async () =>
+        new Response(
+          httpStatus === 204
+            ? null
+            : JSON.stringify({
+                orderId: '0x' + 'bb'.repeat(32),
+                orderStatus: 'open',
+              }),
+          { status: httpStatus },
+        ),
+    );
+    await expect(
+      new UniswapXTransport(() => 'offline-placeholder-key', send).post(
+        {},
+        signature,
+        hash,
+      ),
+    ).rejects.toMatchObject({ outcome: 'unknown' });
+    expect(send).toHaveBeenCalledTimes(1);
+  },
+);

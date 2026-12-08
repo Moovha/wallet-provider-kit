@@ -219,7 +219,9 @@ larger than the matching route limits. Matching self-swaps must contain exactly
 one output to the swapper. Their receipt retains the fee object with
 `basisPoints: 0` and both fee amounts equal to `"0"`. The provider rejects extra
 outputs and unexpected fee transfers. Other accounts and routes retain
-`policy.fee`; a globally zero `policy.fee` is rejected.
+`policy.fee`. An operator may instead set `policy.fee.basisPoints` to `0` for
+all configured routes. These orders require one recipient output, zero fee
+amounts and no fee transfer, and use the regular route spending budget.
 
 Waived orders use a separate durable input budget. Pending signatures retain
 that reservation across restart; adding a waiver changes the policy revision

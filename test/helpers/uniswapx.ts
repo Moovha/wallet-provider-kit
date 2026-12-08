@@ -110,6 +110,7 @@ export async function serviceFixture(
       | undefined;
   },
   feeWaiver = false,
+  zeroFee = false,
 ) {
   const f = orderFixture();
   if (feeWaiver) {
@@ -121,6 +122,10 @@ export async function serviceFixture(
       maximumLifetimeInputUnits: '1000000',
     };
     f.order.baseOutputs.pop();
+  }
+  if (zeroFee) {
+    f.policy.fee.basisPoints = 0;
+    f.order.baseOutputs.splice(1);
   }
   if (transfers) f.policy.recipientPolicy = 'bound-transfer';
   if (fx) {

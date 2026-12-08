@@ -227,7 +227,7 @@ export class UniswapXTransport {
       JSON.stringify({ routing: 'DUTCH_V3', quote, signature }),
     );
     if (
-      r.status !== 201 ||
+      ![200, 201].includes(r.status) ||
       !object(r.body) ||
       r.body.orderId !== orderHash ||
       !status(r.body.orderStatus)

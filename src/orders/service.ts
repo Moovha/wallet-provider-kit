@@ -757,7 +757,7 @@ export class UniswapXOrderService {
             userAccount: { accountId, address: currentWallet.binding.address },
             action,
             budgetId: fingerprint([
-              review.fee.basisPoints === 0
+              review.fee.basisPoints === 0 && this.policy.fee.basisPoints > 0
                 ? 'uniswapx-waived-input-v1'
                 : 'uniswapx-input-v1',
               applicationId,
@@ -813,7 +813,7 @@ export class UniswapXOrderService {
       ) ?? deny();
     await this.database.setBudget(
       record.plan.approval.budgetId,
-      review.fee.basisPoints === 0
+      review.fee.basisPoints === 0 && this.policy.fee.basisPoints > 0
         ? this.policy.feeWaiver!.maximumLifetimeInputUnits
         : route.maximumLifetimeInputUnits,
       this.policyRevision,

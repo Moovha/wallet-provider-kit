@@ -577,3 +577,37 @@ it('journals a scoped zero-fee order once and retains its lifetime reservation a
   expect(f.state.signs).toBe(1);
   expect(f.state.posts).toBe(1);
 });
+
+it('uses the regular durable route budget for a zero-fee policy without a waiver', async () => {
+  const f = await serviceFixture(true, false, false, undefined, false, true);
+  fixtures.push(f);
+  const result = await f.service.submit(f.context, f.accountId, f.quote());
+  expect(result.review.fee).toMatchObject({
+    basisPoints: 0,
+    minimumAmountUnits: '0',
+    quotedStartAmountUnits: '0',
+  });
+  expect(f.state.signs).toBe(1);
+  expect(f.state.posts).toBe(1);
+  await f.restart();
+  expect(
+    (
+      await f.service.read(
+        f.context.principal,
+        f.accountId,
+        result.order_id,
+        false,
+      )
+    ).review.fee.basisPoints,
+  ).toBe(0);
+  f.order.info.nonce++;
+  await expect(
+    f.service.submit(
+      { ...f.context, idempotencyKey: randomUUID() },
+      f.accountId,
+      f.quote(),
+    ),
+  ).rejects.toThrow();
+  expect(f.state.signs).toBe(1);
+  expect(f.state.posts).toBe(1);
+});

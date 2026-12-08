@@ -224,7 +224,6 @@ export function validateUniswapXOrderPolicy(policy: UniswapXOrderPolicy): void {
       !ethers.isAddress(policy.cosigner) ||
       BigInt(policy.cosigner) === 0n ||
       !validSolverOutputFeePolicy(policy.fee) ||
-      policy.fee.basisPoints === 0 ||
       !Array.isArray(policy.routes) ||
       !policy.routes.length ||
       policy.routes.length > 4

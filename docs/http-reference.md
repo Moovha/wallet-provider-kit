@@ -2585,7 +2585,7 @@ Success response schema:
           "properties": {
             "basisPoints": {
               "type": "integer",
-              "minimum": 1,
+              "minimum": 0,
               "maximum": 500
             },
             "recipient": {
