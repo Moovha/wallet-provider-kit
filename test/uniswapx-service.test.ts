@@ -12,6 +12,24 @@ afterEach(async () => {
   for (const f of fixtures.splice(0)) await f.close();
 });
 describe('durable exact-order provider signing', () => {
+  it('discovers acceptance after a lost response without treating discovery as settlement', async () => {
+    const f = await fixture();
+    f.state.postFails = true;
+    const order = await f.service.submit(f.context, f.accountId, f.quote());
+    expect(order.status).toBe('unknown');
+    f.state.publicOpen = true;
+    const observed = await f.service.read(
+      f.context.principal,
+      f.accountId,
+      order.order_id,
+    );
+    expect(observed.status).toBe('open');
+    expect(observed.fill).toBeUndefined();
+    expect(observed.chain_finalized).toBe(false);
+    expect(observed.submission_error).toEqual({ reason: 'transport' });
+    expect(f.state.posts).toBe(1);
+    expect(f.state.signs).toBe(1);
+  });
   it('signs a SafeMessage once, encrypts both retained copies, and never posts twice across restart', async () => {
     const f = await fixture();
     const result = await f.service.submit(f.context, f.accountId, f.quote());
@@ -43,8 +61,13 @@ describe('durable exact-order provider signing', () => {
     const first = await f.service.submit(f.context, f.accountId, f.quote());
     expect(first.status).toBe('unknown');
     expect(first.code).toBe('post_unknown');
+    expect(first.submission_error).toEqual({ reason: 'transport' });
     await f.restart();
     await f.service.runOnce();
+    expect(
+      (await f.service.read(f.context.principal, f.accountId, first.order_id))
+        .submission_error,
+    ).toEqual({ reason: 'transport' });
     await f.service.submit(f.context, f.accountId, f.quote());
     expect(f.state.posts).toBe(1);
     expect(f.state.signs).toBe(1);

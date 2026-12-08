@@ -98,6 +98,18 @@ independently and checked through the actual Safe ERC-1271 handler. Signature
 copies retained by the order service and its signing journal use authenticated
 encryption under the existing private credential key.
 
+## Submission diagnostics and discovery
+
+An optional `submission_error` records bounded protocol diagnostics after a
+failed public POST: a classified reason and, when available, HTTP status,
+recognized upstream code, request reference and revert selector. It contains no
+free-form upstream text, credentials or signature. Consumers with strict receipt
+decoders must accept this optional field before the provider upgrade. Historical
+records without it remain readable; discarded errors cannot be reconstructed.
+An unknown POST outcome can become `open` after a validated public status lookup,
+but success still requires canonical input, output and fee effects. Neither
+lookup failure nor an absent public order authorizes a replacement POST.
+
 ## Application-owned price policies
 
 The toolkit does not select fiat assets, nominal peg mappings, commercial loss

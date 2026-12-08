@@ -5,6 +5,7 @@ import { setAuthenticatedResponseTimeout } from '../service/response-timeout.js'
 import { uuidSchema, problemSchema } from '../service/schemas.js';
 import type { ResolveNetwork } from '../service/network-context.js';
 import type { UniswapXOrderService } from './service.js';
+import { submissionFailureReasons } from './transport.js';
 const units = { type: 'string', pattern: '^[1-9][0-9]{0,38}$' };
 const address = { type: 'string', pattern: '^0x[0-9a-fA-F]{40}$' };
 const hash = { type: 'string', pattern: '^0x[0-9a-fA-F]{64}$' };
@@ -31,6 +32,18 @@ export const uniswapXOrderReceiptSchema = {
       ],
     },
     chain_finalized: { type: 'boolean' },
+    submission_error: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['reason'],
+      properties: {
+        reason: { enum: [...submissionFailureReasons] },
+        http_status: { type: 'integer', minimum: 100, maximum: 599 },
+        upstream_code: { type: 'string', maxLength: 80 },
+        request_id: { type: 'string', format: 'uuid' },
+        revert_selector: { type: 'string', pattern: '^0x[a-f0-9]{8}$' },
+      },
+    },
     cancellation: {
       type: 'object',
       additionalProperties: false,

@@ -69,7 +69,11 @@ import {
   type SolverTwapPolicy,
   type OrderSnapshot,
 } from './price-policy.js';
-import { UniswapXTransport } from './transport.js';
+import {
+  UniswapXTransport,
+  UniswapXTransportError,
+  type OrderSubmissionError,
+} from './transport.js';
 import { recoverUniswapXFill, type OrderFillProof } from './recovery.js';
 
 const tokenAbi = new Interface([
@@ -146,6 +150,7 @@ export interface UniswapXOrderRecord {
     | 'needs_review';
   signature?: ApplicationCredential;
   postDispatched: boolean;
+  submissionError?: OrderSubmissionError;
   chainFinalized?: boolean;
   cancellation?: {
     transactionHash: string;
@@ -938,8 +943,16 @@ export class UniswapXOrderService {
           delete saved.code;
         }
       });
-    } catch {
-      /* Signed authority and unknown dispatch remain held for chain reconciliation. */
+    } catch (error) {
+      // Preserve protocol diagnostics while holding unknown dispatch for reconciliation.
+      const diagnostic: OrderSubmissionError =
+        error instanceof UniswapXTransportError
+          ? error.diagnostic
+          : { reason: 'transport' };
+      await this.onboarding.store.transaction((state) => {
+        const saved = getRecord(state, 'uniswapXOrders', id);
+        saved.submissionError = diagnostic;
+      });
     }
   }
   private async reconcile(record: UniswapXOrderRecord) {
@@ -948,6 +961,28 @@ export class UniswapXOrderService {
       ['succeeded', 'cancelled', 'expired'].includes(record.state)
     )
       return;
+    if (record.postDispatched && record.state === 'unknown') {
+      try {
+        const observation = await this.transport.lookup(
+          record.plan.review.witnessHash,
+          record.plan.review.swapper,
+        );
+        if (
+          observation &&
+          ['open', 'unverified', 'filled'].includes(observation.status)
+        ) {
+          await this.onboarding.store.transaction((state) => {
+            const saved = getRecord(state, 'uniswapXOrders', record.plan.id);
+            if (saved.state === 'unknown') {
+              saved.state = 'open';
+              delete saved.code;
+            }
+          });
+        }
+      } catch {
+        // Discovery cannot prove settlement or prevent canonical chain recovery.
+      }
+    }
     let canonicalityLost = false;
     try {
       await this.withReader(
@@ -1113,6 +1148,9 @@ export class UniswapXOrderService {
       status: record.state,
       review: record.plan.review,
       ...(record.code ? { code: record.code } : {}),
+      ...(record.submissionError
+        ? { submission_error: record.submissionError }
+        : {}),
       ...(record.fill ? { fill: record.fill } : {}),
       ...(record.cancellation ? { cancellation: record.cancellation } : {}),
       chain_finalized: record.chainFinalized ?? false,

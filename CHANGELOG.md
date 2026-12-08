@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Retain bounded UniswapX submission diagnostics in order receipts without
+  free-form errors, credentials or signatures. Unknown dispatch is never reposted.
+- Discover public order acceptance after a lost response without treating an API
+  status as proof of settlement; canonical receipt recovery remains required.
+
 - Retry complete UniswapX verification and recovery proofs on another registered
   RPC when the selected endpoint is unavailable. Signing and public order posting
   remain outside read retries; policy and contract-proof failures stay closed.

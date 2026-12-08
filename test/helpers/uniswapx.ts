@@ -302,6 +302,8 @@ export async function serviceFixture(
   const state = {
     allowance: 1000000n,
     posts: 0,
+    lookups: 0,
+    publicOpen: false,
     rpc: 0,
     postFails: false,
     nonce: 0n,
@@ -325,6 +327,24 @@ export async function serviceFixture(
       );
     }
     if (String(url).startsWith('https://trade-api.gateway.uniswap.org/')) {
+      if (init?.method === 'GET') {
+        state.lookups++;
+        return new Response(
+          JSON.stringify({
+            orders: state.publicOpen
+              ? [
+                  {
+                    orderId: f.quote().orderId,
+                    orderStatus: 'open',
+                    chainId: 8453,
+                    type: 'Dutch_V3',
+                    encodedOrder: f.quote().encodedOrder,
+                  },
+                ]
+              : [],
+          }),
+        );
+      }
       state.posts++;
       if (state.postFails) throw new Error('offline lost response');
       return new Response(
