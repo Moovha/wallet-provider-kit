@@ -157,6 +157,14 @@ export interface UniswapXOrderPolicy {
   reactorCodeHash: string;
   cosigner: string;
   fee: { basisPoints: number; recipient: string };
+  /** Operator-scoped fee waiver; ordinary orders retain the configured fee. */
+  feeWaiver?: {
+    swapper: string;
+    tokenIn: string;
+    tokenOut: string;
+    maximumInputUnits: string;
+    maximumLifetimeInputUnits: string;
+  };
   routes: {
     tokenIn: import('../execution/approved-calls.js').PinnedContract;
     tokenOut: import('../execution/approved-calls.js').PinnedContract;
@@ -183,6 +191,27 @@ const positiveUnits = (value: string) =>
   /^[1-9][0-9]{0,38}$/.test(value) && BigInt(value) < 2n ** 128n;
 export function validateUniswapXOrderPolicy(policy: UniswapXOrderPolicy): void {
   try {
+    const waiver = policy.feeWaiver;
+    if (
+      waiver &&
+      (![waiver.swapper, waiver.tokenIn, waiver.tokenOut].every(
+        (value) => ethers.isAddress(value) && BigInt(value) !== 0n,
+      ) ||
+        !positiveUnits(waiver.maximumInputUnits) ||
+        !positiveUnits(waiver.maximumLifetimeInputUnits) ||
+        BigInt(waiver.maximumInputUnits) >
+          BigInt(waiver.maximumLifetimeInputUnits) ||
+        !policy.routes.some(
+          (route) =>
+            sameAddress(route.tokenIn.address, waiver.tokenIn) &&
+            sameAddress(route.tokenOut.address, waiver.tokenOut) &&
+            BigInt(waiver.maximumInputUnits) <=
+              BigInt(route.maximumInputUnits) &&
+            BigInt(waiver.maximumLifetimeInputUnits) <=
+              BigInt(route.maximumLifetimeInputUnits),
+        ))
+    )
+      throw new Error();
     if (
       policy.profile !== 'uniswapx-v3-order-v1' ||
       (policy.recipientPolicy !== undefined &&
@@ -195,6 +224,7 @@ export function validateUniswapXOrderPolicy(policy: UniswapXOrderPolicy): void {
       !ethers.isAddress(policy.cosigner) ||
       BigInt(policy.cosigner) === 0n ||
       !validSolverOutputFeePolicy(policy.fee) ||
+      policy.fee.basisPoints === 0 ||
       !Array.isArray(policy.routes) ||
       !policy.routes.length ||
       policy.routes.length > 4
@@ -269,6 +299,21 @@ export function reviewUniswapXV3Order(
       encodedOrder,
     );
     const input = order.baseInput;
+    const waiver = policy.feeWaiver;
+    const waived = Boolean(
+      waiver &&
+      sameAddress(waiver.swapper, safe) &&
+      sameAddress(waiver.tokenIn, input.token) &&
+      order.baseOutputs.every((output: { token: string }) =>
+        sameAddress(output.token, waiver.tokenOut),
+      ),
+    );
+    if (
+      waived &&
+      ((recipient !== undefined && !sameAddress(recipient, safe)) ||
+        input.maxAmount > BigInt(waiver!.maximumInputUnits))
+    )
+      throw new Error();
     const route = policy.routes.find(
       (route) =>
         sameAddress(route.tokenIn.address, input.token) &&
@@ -307,7 +352,7 @@ export function reviewUniswapXV3Order(
       cosignerOutputAmounts: order.baseOutputs.map(() => 0n),
       tokenOut: route.tokenOut.address,
       recipient: destination,
-      feePolicy: policy.fee,
+      feePolicy: waived ? { ...policy.fee, basisPoints: 0 } : policy.fee,
     });
     if (!economics.outputFee) throw new Error();
     return {

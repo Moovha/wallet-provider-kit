@@ -210,3 +210,18 @@ Once order records exist, do not roll back to a binary that cannot read their
 collection or restore an older database over outstanding authority. Keep the
 compatible recovery service running with order signing disabled until every
 retained effect is accounted for. A code rollback cannot cancel a disclosed order.
+
+## Scoped fee waivers
+
+An operator may configure `policy.feeWaiver` for one `swapper`, `tokenIn` and
+`tokenOut`, with positive `maximumInputUnits` and `maximumLifetimeInputUnits` no
+larger than the matching route limits. Matching self-swaps must contain exactly
+one output to the swapper. Their receipt retains the fee object with
+`basisPoints: 0` and both fee amounts equal to `"0"`. The provider rejects extra
+outputs and unexpected fee transfers. Other accounts and routes retain
+`policy.fee`; a globally zero `policy.fee` is rejected.
+
+Waived orders use a separate durable input budget. Pending signatures retain
+that reservation across restart; adding a waiver changes the policy revision
+and requires current consent. Previously retained orders keep their original
+review and recovery checks. Omitting the waiver disables new waived orders.

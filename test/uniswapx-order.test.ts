@@ -147,3 +147,49 @@ describe('narrow Base UniswapX V3 witness review', () => {
     );
   });
 });
+
+it('allows a single-output waiver only for the configured swapper, route and input bound', () => {
+  const f = fixture();
+  f.policy.feeWaiver = {
+    swapper: golden.safe,
+    tokenIn: f.order.baseInput.token,
+    tokenOut: f.order.baseOutputs[0].token,
+    maximumInputUnits: '500000',
+    maximumLifetimeInputUnits: '500000',
+  };
+  f.order.baseOutputs.pop();
+  const review = () =>
+    reviewUniswapXV3Order(f.encode(), golden.safe, f.policy, f.now);
+  assert.equal(review().fee.basisPoints, 0);
+  assert.equal(review().fee.minimumAmountUnits, '0');
+  for (const key of ['swapper', 'tokenIn', 'tokenOut'] as const) {
+    const before = f.policy.feeWaiver[key];
+    f.policy.feeWaiver[key] = feeRecipient;
+    assert.throws(review, /wallet_provider_input/);
+    f.policy.feeWaiver[key] = before;
+  }
+  f.policy.feeWaiver.maximumInputUnits = '499999';
+  assert.throws(review, /wallet_provider_input/);
+  delete f.policy.feeWaiver;
+  assert.throws(review, /wallet_provider_input/);
+});
+it('does not accept a fee output under a scoped waiver or a globally zero fee policy', () => {
+  const f = fixture();
+  f.policy.feeWaiver = {
+    swapper: golden.safe,
+    tokenIn: f.order.baseInput.token,
+    tokenOut: f.order.baseOutputs[0].token,
+    maximumInputUnits: '500000',
+    maximumLifetimeInputUnits: '500000',
+  };
+  assert.throws(
+    () => reviewUniswapXV3Order(f.encode(), golden.safe, f.policy, f.now),
+    /wallet_provider_input/,
+  );
+  delete f.policy.feeWaiver;
+  f.policy.fee.basisPoints = 0;
+  assert.throws(
+    () => reviewUniswapXV3Order(f.encode(), golden.safe, f.policy, f.now),
+    /wallet_provider_input/,
+  );
+});

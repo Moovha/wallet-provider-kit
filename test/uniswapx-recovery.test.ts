@@ -358,3 +358,19 @@ it('bounds recovery to a 10,000-block span', async () => {
     recoverUniswapXFill(f.rpc, f.review, 100, genesisHash),
   ).rejects.toThrow('wallet_provider_unavailable');
 });
+
+it('verifies zero-fee settlement and rejects an unexpected fee transfer', () => {
+  const f = fixture();
+  f.review.fee = {
+    ...f.review.fee,
+    basisPoints: 0,
+    minimumAmountUnits: '0',
+    quotedStartAmountUnits: '0',
+  };
+  const noFee = {
+    ...f.receipt,
+    logs: f.receipt.logs.filter((_, index) => index !== 2),
+  };
+  expect(verifyOrderFillReceipt(f.review, noFee)?.feeAmountUnits).toBe('0');
+  expect(verifyOrderFillReceipt(f.review, f.receipt)).toBeNull();
+});

@@ -546,3 +546,34 @@ describe('complete order RPC proof failover', () => {
     expect(f.state.posts).toBe(1);
   });
 });
+
+it('journals a scoped zero-fee order once and retains its lifetime reservation across restart', async () => {
+  const f = await serviceFixture(true, false, false, undefined, true);
+  fixtures.push(f);
+  const result = await f.service.submit(f.context, f.accountId, f.quote());
+  expect(result.review.fee).toMatchObject({
+    basisPoints: 0,
+    minimumAmountUnits: '0',
+    quotedStartAmountUnits: '0',
+  });
+  expect(f.state.signs).toBe(1);
+  expect(f.state.posts).toBe(1);
+  await f.restart();
+  const saved = await f.service.read(
+    f.context.principal,
+    f.accountId,
+    result.order_id,
+    false,
+  );
+  expect(saved.review.fee.basisPoints).toBe(0);
+  f.order.info.nonce++;
+  await expect(
+    f.service.submit(
+      { ...f.context, idempotencyKey: randomUUID() },
+      f.accountId,
+      f.quote(),
+    ),
+  ).rejects.toThrow();
+  expect(f.state.signs).toBe(1);
+  expect(f.state.posts).toBe(1);
+});

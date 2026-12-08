@@ -37,7 +37,7 @@ export function validSolverOutputFeePolicy(
     !!policy &&
     typeof policy === 'object' &&
     Number.isInteger(policy.basisPoints) &&
-    policy.basisPoints > 0 &&
+    policy.basisPoints >= 0 &&
     policy.basisPoints <= 500 &&
     nonzeroAddress(policy.recipient)
   );
@@ -125,7 +125,7 @@ export function assessUniswapXV3Outputs(input: {
     )
       throw new Error();
     if (
-      input.outputs.length !== (policy ? 2 : 1) ||
+      input.outputs.length !== (policy && policy.basisPoints > 0 ? 2 : 1) ||
       input.cosignerOutputAmounts.length !== input.outputs.length ||
       input.outputs.some((output) => !same(output.token, input.tokenOut))
     )
@@ -133,12 +133,14 @@ export function assessUniswapXV3Outputs(input: {
     const userIndex = input.outputs.findIndex((output) =>
       same(output.recipient, input.recipient),
     );
-    const feeIndex = policy
-      ? input.outputs.findIndex((output) =>
-          same(output.recipient, policy.recipient),
-        )
-      : -1;
-    if (userIndex < 0 || (policy && feeIndex < 0)) throw new Error();
+    const feeIndex =
+      policy && policy.basisPoints > 0
+        ? input.outputs.findIndex((output) =>
+            same(output.recipient, policy.recipient),
+          )
+        : -1;
+    if (userIndex < 0 || (policy && policy.basisPoints > 0 && feeIndex < 0))
+      throw new Error();
     const user = checkedCurve(
       input.outputs[userIndex],
       input.cosignerOutputAmounts[userIndex],
@@ -147,6 +149,19 @@ export function assessUniswapXV3Outputs(input: {
       return {
         amountOutUnits: user.start.toString(),
         minimumAmountOutUnits: user.minimum.toString(),
+      };
+    if (policy.basisPoints === 0)
+      return {
+        amountOutUnits: user.start.toString(),
+        minimumAmountOutUnits: user.minimum.toString(),
+        outputFee: {
+          policy: 'uniswapx_output_fee_v1',
+          token: input.tokenOut,
+          recipient: policy.recipient,
+          basisPoints: 0,
+          minimumAmountUnits: '0',
+          quotedStartAmountUnits: '0',
+        },
       };
     const fee = checkedCurve(
       input.outputs[feeIndex],

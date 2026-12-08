@@ -2747,6 +2747,39 @@ Success response schema:
         "recipientPolicy": {
           "enum": ["self", "bound-transfer"],
           "description": "Defaults to self. bound-transfer permits an explicit recipient matching the signed output and requires fresh order consent."
+        },
+        "feeWaiver": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "swapper",
+            "tokenIn",
+            "tokenOut",
+            "maximumInputUnits",
+            "maximumLifetimeInputUnits"
+          ],
+          "properties": {
+            "swapper": {
+              "type": "string",
+              "pattern": "^0x[0-9a-fA-F]{40}$"
+            },
+            "tokenIn": {
+              "type": "string",
+              "pattern": "^0x[0-9a-fA-F]{40}$"
+            },
+            "tokenOut": {
+              "type": "string",
+              "pattern": "^0x[0-9a-fA-F]{40}$"
+            },
+            "maximumInputUnits": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]{0,38}$"
+            },
+            "maximumLifetimeInputUnits": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]{0,38}$"
+            }
+          }
         }
       }
     },
@@ -5637,16 +5670,16 @@ Success response schema:
             },
             "basisPoints": {
               "type": "integer",
-              "minimum": 1,
+              "minimum": 0,
               "maximum": 500
             },
             "minimumAmountUnits": {
               "type": "string",
-              "pattern": "^[1-9][0-9]{0,38}$"
+              "pattern": "^(0|[1-9][0-9]{0,38})$"
             },
             "quotedStartAmountUnits": {
               "type": "string",
-              "pattern": "^[1-9][0-9]{0,38}$"
+              "pattern": "^(0|[1-9][0-9]{0,38})$"
             }
           }
         }
@@ -5719,7 +5752,7 @@ Success response schema:
         },
         "feeAmountUnits": {
           "type": "string",
-          "pattern": "^[1-9][0-9]{0,38}$"
+          "pattern": "^(0|[1-9][0-9]{0,38})$"
         }
       }
     }
@@ -5992,16 +6025,16 @@ Success response schema:
             },
             "basisPoints": {
               "type": "integer",
-              "minimum": 1,
+              "minimum": 0,
               "maximum": 500
             },
             "minimumAmountUnits": {
               "type": "string",
-              "pattern": "^[1-9][0-9]{0,38}$"
+              "pattern": "^(0|[1-9][0-9]{0,38})$"
             },
             "quotedStartAmountUnits": {
               "type": "string",
-              "pattern": "^[1-9][0-9]{0,38}$"
+              "pattern": "^(0|[1-9][0-9]{0,38})$"
             }
           }
         }
@@ -6074,7 +6107,7 @@ Success response schema:
         },
         "feeAmountUnits": {
           "type": "string",
-          "pattern": "^[1-9][0-9]{0,38}$"
+          "pattern": "^(0|[1-9][0-9]{0,38})$"
         }
       }
     }

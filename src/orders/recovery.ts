@@ -152,7 +152,8 @@ export function verifyOrderFillReceipt(
       senderOutputDebit !== 0n ||
       senderOutputCredit !== 0n ||
       outputCredit < BigInt(review.minimumAmountOutUnits) ||
-      feeCredit < BigInt(review.fee.minimumAmountUnits)
+      feeCredit < BigInt(review.fee.minimumAmountUnits) ||
+      (review.fee.basisPoints === 0 && feeCredit !== 0n)
     )
       throw new Error();
     const expectedFee =

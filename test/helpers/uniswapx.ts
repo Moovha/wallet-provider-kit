@@ -109,8 +109,19 @@ export async function serviceFixture(
       | import('../../src/orders/application-price-policy.js').OrderPricePolicyAdapter
       | undefined;
   },
+  feeWaiver = false,
 ) {
   const f = orderFixture();
+  if (feeWaiver) {
+    f.policy.feeWaiver = {
+      swapper: f.safe,
+      tokenIn: f.order.baseInput.token,
+      tokenOut: f.order.baseOutputs[0].token,
+      maximumInputUnits: '1000000',
+      maximumLifetimeInputUnits: '1000000',
+    };
+    f.order.baseOutputs.pop();
+  }
   if (transfers) f.policy.recipientPolicy = 'bound-transfer';
   if (fx) {
     f.policy.pricePolicy = {

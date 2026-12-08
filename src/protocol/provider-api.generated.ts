@@ -5152,6 +5152,13 @@ export interface operations {
                              * @enum {unknown}
                              */
                             recipientPolicy?: "self" | "bound-transfer";
+                            feeWaiver?: {
+                                swapper: string;
+                                tokenIn: string;
+                                tokenOut: string;
+                                maximumInputUnits: string;
+                                maximumLifetimeInputUnits: string;
+                            };
                         };
                         contract_call_terms?: {
                             policy: {
