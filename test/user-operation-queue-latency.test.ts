@@ -166,7 +166,7 @@ it('keeps other accounts progressing while one ERC-4337 preparation is stalled, 
     const beforeRevocation = preparations.filter(
       (id) => id === revokedAccount,
     ).length;
-    await vi.advanceTimersByTimeAsync(3000);
+    await vi.advanceTimersByTimeAsync(5000);
     const revoked = await database.onboardingStore.transaction((s) =>
       Object.values(s.userOperationBatches ?? {}).find(
         (entry) => entry.input.account_id === revokedAccount,

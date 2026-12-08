@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import {
   pendingFunding,
+  requiredPendingFunding,
   type FundingReservation,
 } from '../src/sponsorship/funding.js';
 import { normalizeObligation } from '../src/runtime-configuration/obligations.js';
@@ -243,4 +244,414 @@ it('enforces the durable pending-operation limit even with enough ETH for anothe
     }),
   ).rejects.toMatchObject(denied);
   expect(t.f.db.sponsorship.load(next.action_id)).toBeNull();
+});
+
+it('preserves retained signing bindings while removing an implicit count limit without removing monetary limits', async () => {
+  const t = await funded(undefined, 1);
+  t.setBalance('10000000');
+  const first = await t.f.source();
+  await t.service.admit(t.f.context, first.action_id, t.f.operation);
+  const config = structuredClone(t.f.config);
+  config.sponsors[0].funding = {
+    maximumOperationCostWei: '5000000',
+    maximumPendingWei: '10000000',
+    legacyPendingOperationLimit: 1,
+  };
+  const service = new Safe4337SigningService(
+    t.f.actions,
+    t.f.db,
+    config,
+    {
+      backend: t.f.backend,
+      authorization: async () => 'Bearer offline-fixture',
+      authorizeSponsorship: async (_context, terms) => ({
+        termsHash: fingerprint(terms),
+        consentReference: 'safe4337-consent',
+        funding: {
+          balanceWei: '10000000',
+          blockNumber: '0x10',
+          checkedAt: new Date().toISOString(),
+        },
+      }),
+    },
+    t.f.request,
+  );
+  expect(service.executionBinding().configurationHash).toBe(
+    t.service.executionBinding().configurationHash,
+  );
+  const next = await t.second();
+  t.f.state.nonce = 1;
+  await service.admit(t.f.context, next.action_id, {
+    ...t.f.operation,
+    nonce: '0x1',
+  });
+  expect(t.f.db.sponsorship.load(next.action_id)).not.toBeNull();
+  const third = await t.f.actions.requestCalls(
+    { ...t.f.context, idempotencyKey: randomUUID() },
+    t.f.input,
+    async () => '2',
+  );
+  t.f.state.nonce = 2;
+  await expect(
+    service.admit(t.f.context, third.action_id, {
+      ...t.f.operation,
+      nonce: '0x2',
+    }),
+  ).rejects.toMatchObject(denied);
+  expect(t.f.db.sponsorship.load(third.action_id)).toBeNull();
+});
+
+it('plans a refill for unfinalized reservations plus the next operation without granting spending authority', () => {
+  const funding = {
+    ...proof(),
+    balanceWei: '60000000000000',
+    maximumPendingWei: '1000000000000000',
+  };
+  const held = [
+    { costWei: '40252132000000', observation: observation('included') },
+  ];
+  const next = '40000000000000';
+  expect(requiredPendingFunding(held, funding, next)).toBe(80252132000000n);
+  expect(() => pendingFunding(held, funding, next)).toThrow();
+  expect(
+    pendingFunding(held, { ...funding, balanceWei: '80252132000000' }, next),
+  ).toBe(80252132000000n);
+  expect(() =>
+    requiredPendingFunding(
+      held,
+      { ...funding, maximumPendingWei: '70000000000000' },
+      next,
+    ),
+  ).toThrow();
+  expect(
+    requiredPendingFunding(
+      [{ ...held[0], observation: observation('finalized') }],
+      funding,
+      next,
+    ),
+  ).toBe(40000000000000n);
+});
+
+it('calculates durable refill requirements in the admission transaction and counts the current action once', async () => {
+  const t = await funded();
+  const first = await t.f.source();
+  await t.service.admit(t.f.context, first.action_id, t.f.operation);
+  const saved = t.f.db.sponsorship.load(first.action_id)!;
+  const cost = BigInt(saved.maximumCostWei);
+  const funding = {
+    ...proof(),
+    balanceWei: cost.toString(),
+    maximumPendingWei: (cost * 3n).toString(),
+    maximumPendingOperations: 3,
+  };
+  await t.f.db.onboardingStore.transaction(() => {
+    expect(
+      t.f.db.sponsorship.requiredFunding(
+        randomUUID(),
+        saved.gasBudgetId,
+        funding,
+        cost.toString(),
+      ),
+    ).toBe(cost * 2n);
+    expect(
+      t.f.db.sponsorship.requiredFunding(
+        first.action_id,
+        saved.gasBudgetId,
+        funding,
+        cost.toString(),
+      ),
+    ).toBe(cost);
+    expect(() =>
+      t.f.db.sponsorship.requiredFunding(
+        first.action_id,
+        'another-budget',
+        funding,
+        cost.toString(),
+      ),
+    ).toThrow();
+  });
+});
+
+it('admits a second operation before first-operation finality by refilling, without releasing the first reservation', async () => {
+  const { FundingMonitor } =
+    await import('../src/sponsorship/funding-monitor.js');
+  const { infrastructureFundingPlan } =
+    await import('../src/sponsorship/infrastructure-funding.js');
+  const t = await funded();
+  const first = await t.f.source();
+  await t.service.admit(t.f.context, first.action_id, t.f.operation);
+  const firstRecord = t.f.db.sponsorship.load(first.action_id)!;
+  const cost = BigInt(firstRecord.maximumCostWei);
+  let balance = cost;
+  const refills: bigint[] = [];
+  await t.f.db.onboardingStore.transaction((s) => {
+    (s.userOperationExecutions ??= {})[first.action_id] = {
+      observation: observation('included'),
+    } as UserOperationExecution;
+  });
+  const monitor = new FundingMonitor(
+    async () => [],
+    async (_app, _force, required) => {
+      const plan = infrastructureFundingPlan({
+        deposit: balance,
+        depositTarget: required!,
+        executor: 30n,
+        executorTarget: 30n,
+        funding: cost * 4n,
+        allowance: cost * 4n,
+      });
+      expect(plan.status).toBe('replenishing');
+      refills.push(plan.deposit);
+      balance += plan.deposit;
+    },
+  );
+  const service = new Safe4337SigningService(
+    t.f.actions,
+    t.f.db,
+    t.f.config,
+    {
+      backend: t.f.backend,
+      authorization: async () => 'Bearer offline-fixture',
+      authorizeSponsorship: async (context, terms) => {
+        const funding = {
+          ...proof(),
+          balanceWei: balance.toString(),
+          maximumPendingWei: (cost * 3n).toString(),
+          maximumPendingOperations: 3,
+        };
+        const required = await t.f.actions.withAuthorizedCalls(
+          context.principal,
+          terms.operationId,
+          () =>
+            t.f.db.sponsorship.requiredFunding(
+              terms.operationId,
+              firstRecord.gasBudgetId,
+              funding,
+              terms.maximumCostWei,
+            ),
+        );
+        await monitor.beforeAdmission('application', balance, required, cost);
+        return {
+          termsHash: fingerprint(terms),
+          consentReference: 'safe4337-consent',
+          funding: {
+            balanceWei: balance.toString(),
+            blockNumber: '0x10',
+            checkedAt: new Date().toISOString(),
+          },
+        };
+      },
+    },
+    t.f.request,
+  );
+  const next = await t.second();
+  t.f.state.nonce = 1;
+  try {
+    await service.admit(t.f.context, next.action_id, {
+      ...t.f.operation,
+      nonce: '0x1',
+    });
+    expect(refills).toEqual([cost]);
+    expect(balance).toBe(cost * 2n);
+    expect(t.f.db.sponsorship.load(next.action_id)).not.toBeNull();
+    expect(t.f.db.sponsorship.load(first.action_id)!.maximumCostWei).toBe(
+      firstRecord.maximumCostWei,
+    );
+    await t.f.db.onboardingStore.transaction((s) => {
+      expect(
+        s.userOperationExecutions![first.action_id].observation.state,
+      ).toBe('included');
+    });
+    expect(t.f.state.posts + t.f.state.signs).toBe(0);
+  } finally {
+    await monitor.close();
+  }
+});
+
+it('releases an expired unpublished quote atomically while retaining lifetime charges and fencing clock rollback', async () => {
+  const t = await funded();
+  const source = await t.f.source();
+  await t.service.admit(t.f.context, source.action_id, t.f.operation);
+  t.f.state.lostPaymaster = true;
+  await expect(
+    t.service.sponsor(t.f.context, source.action_id),
+  ).rejects.toBeDefined();
+  const record = t.f.db.sponsorship.load(source.action_id)!;
+  const before = t.f.db.budget(record.gasBudgetId);
+  expect(await t.service.releaseUnsigned(source.action_id)).toBe(false);
+  const now = Date.now();
+  vi.useFakeTimers({ toFake: ['Date'] });
+  try {
+    vi.setSystemTime(Number(record.validUntil) * 1000 + 1000);
+    expect(await t.service.releaseUnsigned(source.action_id)).toBe(true);
+    expect(t.f.db.budget(record.gasBudgetId)).toEqual(before);
+    const held = await t.f.db.onboardingStore.transaction(() =>
+      t.f.db.sponsorship.requiredFunding(
+        randomUUID(),
+        record.gasBudgetId,
+        { ...record.funding!, checkedAt: new Date().toISOString() },
+        '0',
+      ),
+    );
+    expect(held).toBe(0n);
+    expect(t.f.state.signs).toBe(0);
+    expect(t.f.state.posts).toBe(1);
+    await t.f.restart();
+    vi.setSystemTime(now);
+    const recovered = new Safe4337SigningService(
+      t.f.actions,
+      t.f.db,
+      t.f.config,
+      {
+        backend: t.f.backend,
+        authorization: async () => 'Bearer offline-fixture',
+        authorizeSponsorship: async (_context, terms) => ({
+          termsHash: fingerprint(terms),
+          consentReference: 'safe4337-consent',
+          funding: {
+            balanceWei: '5000000',
+            blockNumber: '0x10',
+            checkedAt: new Date().toISOString(),
+          },
+        }),
+      },
+      t.f.request,
+    );
+    await expect(
+      recovered.sponsor(t.f.context, source.action_id),
+    ).rejects.toMatchObject(denied);
+    expect(t.f.state.posts).toBe(1);
+    expect(
+      await t.f.db.onboardingStore.transaction(
+        (s) => s.supportedActions![source.action_id],
+      ),
+    ).toMatchObject({ status: 'denied', nonceReleased: true });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('recovers retained unsigned holds during a later funding admission without replaying the old quote', async () => {
+  const t = await funded();
+  const source = await t.f.source();
+  await t.service.admit(t.f.context, source.action_id, t.f.operation);
+  t.f.state.lostPaymaster = true;
+  await expect(
+    t.service.sponsor(t.f.context, source.action_id),
+  ).rejects.toBeDefined();
+  const record = t.f.db.sponsorship.load(source.action_id)!;
+  vi.useFakeTimers({ toFake: ['Date'] });
+  try {
+    vi.setSystemTime(Number(record.validUntil) * 1000 + 1000);
+    t.f.state.nonce = 1;
+    const next = await t.second();
+    await expect(
+      t.service.admit(
+        { ...t.f.context, idempotencyKey: randomUUID() },
+        next.action_id,
+        { ...t.f.operation, nonce: '0x1' },
+      ),
+    ).resolves.toMatchObject({ operation_id: next.action_id });
+    expect(
+      await t.f.db.onboardingStore.transaction(
+        (s) => s.supportedActions![source.action_id],
+      ),
+    ).toMatchObject({ status: 'denied', nonceReleased: true });
+    expect(t.f.state.posts).toBe(1);
+    expect(t.f.state.signs).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each([false, true])(
+  'retains published payload and possible private-signing exposure after wall-clock expiry (private attempt: %s)',
+  async (privateAttempt) => {
+    const t = await funded();
+    const source = await t.f.source();
+    await t.service.admit(t.f.context, source.action_id, t.f.operation);
+    await t.service.sponsor(t.f.context, source.action_id);
+    await t.service.prepareSignatureRequest(
+      t.f.context,
+      source.action_id,
+      '100',
+    );
+    if (privateAttempt) {
+      t.f.state.lostSign = true;
+      await expect(
+        t.service.sign(t.f.context, source.action_id),
+      ).rejects.toBeDefined();
+    }
+    const record = t.f.db.sponsorship.load(source.action_id)!;
+    expect(t.f.db.hasActionAttempts(record.signingActionId)).toBe(
+      privateAttempt,
+    );
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(Number(record.validUntil) * 1000 + 1000);
+      expect(await t.service.releaseUnsigned(source.action_id)).toBe(false);
+      await expect(
+        t.f.actions.requestCalls(
+          { ...t.f.context, idempotencyKey: randomUUID() },
+          t.f.input,
+          async () => '0',
+        ),
+      ).rejects.toMatchObject({ code: 'wallet_attempt_conflict' });
+      expect(
+        await t.f.db.onboardingStore.transaction(
+          (s) => s.supportedActions![source.action_id].nonceReleased,
+        ),
+      ).not.toBe(true);
+      const held = await t.f.db.onboardingStore.transaction(() =>
+        t.f.db.sponsorship.requiredFunding(
+          randomUUID(),
+          record.gasBudgetId,
+          { ...record.funding!, checkedAt: new Date().toISOString() },
+          '0',
+        ),
+      );
+      expect(held).toBe(BigInt(record.maximumCostWei));
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
+
+it('retains a possible private signing effect even when retained publication metadata is missing', async () => {
+  const t = await funded();
+  const source = await t.f.source();
+  await t.service.admit(t.f.context, source.action_id, t.f.operation);
+  await t.service.sponsor(t.f.context, source.action_id);
+  t.f.state.lostSign = true;
+  await expect(
+    t.service.sign(t.f.context, source.action_id),
+  ).rejects.toBeDefined();
+  const record = t.f.db.sponsorship.load(source.action_id)!;
+  expect(t.f.db.hasActionAttempts(record.signingActionId)).toBe(true);
+  await t.f.db.onboardingStore.transaction((state) => {
+    delete state.sponsorships![source.action_id].signatureCollection;
+  });
+  vi.useFakeTimers({ toFake: ['Date'] });
+  try {
+    vi.setSystemTime(Number(record.validUntil) * 1000 + 1000);
+    expect(await t.service.releaseUnsigned(source.action_id)).toBe(false);
+    await expect(
+      t.f.actions.requestCalls(
+        { ...t.f.context, idempotencyKey: randomUUID() },
+        t.f.input,
+        async () => '0',
+      ),
+    ).rejects.toMatchObject({ code: 'wallet_attempt_conflict' });
+    const held = await t.f.db.onboardingStore.transaction(() =>
+      t.f.db.sponsorship.requiredFunding(
+        randomUUID(),
+        record.gasBudgetId,
+        { ...record.funding!, checkedAt: new Date().toISOString() },
+        '0',
+      ),
+    );
+    expect(held).toBe(BigInt(record.maximumCostWei));
+  } finally {
+    vi.useRealTimers();
+  }
 });

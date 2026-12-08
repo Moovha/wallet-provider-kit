@@ -211,7 +211,7 @@ describe('toolkit-owned SQLite storage', () => {
       inspect
         .prepare("SELECT name FROM sqlite_schema WHERE type='trigger'")
         .all(),
-    ).toEqual([]);
+    ).toHaveLength(14);
     inspect.close();
     db.close();
     expect(await db.ready()).toBe(false);
@@ -742,6 +742,59 @@ describe('SQLite financial approvals and journals', () => {
     );
     expect(await f.service.sign(f.context, f.action.action_id)).toMatch(/^0x/);
     expect(f.provider.signTypedData).toHaveBeenCalledTimes(1);
+  });
+
+  it('reclaims an unavailable pre-signing authorization with one reservation after restart', async () => {
+    const f = await fixture();
+    const attempt = await f.financial.authority.sign(
+      f.context,
+      f.action.action_id,
+    );
+    f.authorize
+      .mockResolvedValueOnce(f.current)
+      .mockResolvedValueOnce(f.current)
+      .mockRejectedValueOnce(new Error('temporary chain read failure'));
+
+    await expect(
+      f.service.sign(f.context, f.action.action_id),
+    ).rejects.toMatchObject({
+      code: 'wallet_provider_unavailable',
+      outcome: 'not_dispatched',
+    });
+    expect(f.provider.signTypedData).not.toHaveBeenCalled();
+    expect(await f.db.budget(f.approval.budgetId)).toEqual({
+      maximum: '2',
+      reserved: '1',
+    });
+    f.db.close();
+
+    const db = open(f.directory);
+    const financial = db.financialAuthority(f.options);
+    const restarted = new EmbeddedWalletService(
+      financial.authority,
+      createJournaledWalletProvider(f.provider, {
+        namespace: f.options.namespace,
+        journal: financial.journal,
+        authorizeAttempt: financial.authorizeAttempt,
+      }),
+    );
+    f.authorize.mockResolvedValueOnce({ ...f.current, grantId: randomUUID() });
+    await expect(restarted.sign(f.context, f.action.action_id)).rejects.toThrow(
+      'wallet_authorization_denied',
+    );
+    expect(f.provider.signTypedData).not.toHaveBeenCalled();
+
+    const signature = await restarted.sign(f.context, f.action.action_id);
+    expect(await restarted.sign(f.context, f.action.action_id)).toBe(signature);
+    expect(f.provider.signTypedData).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ accountId: f.account.accountId }),
+      expect.objectContaining({ action_id: f.action.action_id }),
+      attempt?.attemptId,
+    );
+    expect(await db.budget(f.approval.budgetId)).toEqual({
+      maximum: '2',
+      reserved: '1',
+    });
   });
 
   it('keeps a crash before dispatch completion pending and never redispatches signing', async () => {

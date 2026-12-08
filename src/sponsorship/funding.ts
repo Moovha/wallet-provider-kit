@@ -3,16 +3,20 @@ import type { UserOperationObservation } from './execution-types.js';
 
 /** Trusted host observation of the selected paymaster's deposit at a fixed block. */
 export interface FundingSnapshot {
+  /** Hash of the fixed balance block; required for inclusion-based accounting. */
+  blockHash?: string;
+  /** Provider funding-ledger branch proof, never supplied by an application request. */
+  fundingEpoch?: string;
   balanceWei: string;
   blockNumber: string;
   checkedAt: string;
 }
 export interface FundingReservation extends FundingSnapshot {
   maximumPendingWei: string;
-  maximumPendingOperations: number;
+  maximumPendingOperations?: number;
   accountingOnly: boolean;
 }
-export function pendingFunding(
+export function requiredPendingFunding(
   records: { costWei: string; observation?: UserOperationObservation }[],
   funding: FundingReservation,
   additionalCost?: string,
@@ -42,9 +46,9 @@ export function pendingFunding(
     !Number.isFinite(observed) ||
     observed > Date.now() ||
     Date.now() - observed > 15000 ||
-    !Number.isInteger(funding.maximumPendingOperations) ||
-    funding.maximumPendingOperations < 1 ||
-    funding.maximumPendingOperations > 16
+    (funding.maximumPendingOperations !== undefined &&
+      (!Number.isSafeInteger(funding.maximumPendingOperations) ||
+        funding.maximumPendingOperations < 1))
   )
     deny();
   const height = block(funding.blockNumber);
@@ -67,11 +71,24 @@ export function pendingFunding(
     outstanding.reduce((sum, r) => sum + uint(r.costWei), 0n) +
     (additionalCost === undefined ? 0n : uint(additionalCost));
   if (
-    outstanding.length + (additionalCost === undefined ? 0 : 1) >
-      funding.maximumPendingOperations ||
-    held > uint(funding.maximumPendingWei) ||
-    held > uint(funding.balanceWei)
+    (funding.maximumPendingOperations !== undefined &&
+      outstanding.length + (additionalCost === undefined ? 0 : 1) >
+        funding.maximumPendingOperations) ||
+    held > uint(funding.maximumPendingWei)
   )
     deny();
+  uint(funding.balanceWei);
+  return held;
+}
+
+/** Current funds remain authoritative even when refill planning calculated a higher target. */
+export function pendingFunding(
+  records: Parameters<typeof requiredPendingFunding>[0],
+  funding: FundingReservation,
+  additionalCost?: string,
+) {
+  const held = requiredPendingFunding(records, funding, additionalCost);
+  if (held > BigInt(funding.balanceWei))
+    throw new WalletProviderError('wallet_authorization_denied');
   return held;
 }

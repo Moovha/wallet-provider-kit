@@ -1,3 +1,4 @@
+import { getRecord, matchingRecords } from '../onboarding/records.js';
 import { solidityPacked } from 'ethers';
 import {
   initialSafeOwnerPolicy,
@@ -48,6 +49,7 @@ import {
 } from './safe-op.js';
 import type { SponsorshipAdmission } from './admission.js';
 import {
+  LocalPaymasterAuthorizationUnavailable,
   localPaymasterUrl,
   type LocalPaymasterAuthorization,
 } from './local-paymaster.js';
@@ -123,6 +125,17 @@ export class Safe4337SigningService {
     const financialConfiguration = structuredClone(this.config);
     for (const account of financialConfiguration.basePolicy.accounts)
       delete account.ownerPolicy;
+    for (const sponsor of financialConfiguration.sponsors) {
+      if (sponsor.funding) {
+        const legacy = sponsor.funding.legacyPendingOperationLimit;
+        delete sponsor.funding.legacyPendingOperationLimit;
+        if (
+          legacy !== undefined &&
+          sponsor.funding.maximumPendingOperations === undefined
+        )
+          sponsor.funding.maximumPendingOperations = legacy;
+      }
+    }
     delete financialConfiguration.acceptance.aggregateReads;
     delete financialConfiguration.acceptance.observationRpcUrls;
     this.configurationHash = fingerprint([
@@ -169,8 +182,20 @@ export class Safe4337SigningService {
       input,
       async () => BigInt(operation.nonce).toString(),
       expiresAt,
+      this.config.acceptance.domain,
     );
     return this.admit(context, source.action_id, operation);
+  }
+  /** Close expired, unpublished operations without changing lifetime accounting or replaying paymaster work. */
+  async releaseUnsigned(id: string) {
+    return this.actions.onboarding.store.transaction((state) => {
+      if (
+        getRecord(state, 'deploymentBindings', 'service-v1')?.activeRevision !==
+        this.actions.revision
+      )
+        deny();
+      return this.database.sponsorship.releaseUnsigned(id);
+    });
   }
   executionBinding() {
     return {
@@ -261,7 +286,16 @@ export class Safe4337SigningService {
       request.maximumCostWei !== record.maximumCostWei
     )
       deny();
-    await this.current(record.context, record, false);
+    try {
+      await this.current(record.context, record, false);
+    } catch (error) {
+      if (
+        error instanceof WalletProviderError &&
+        error.code === 'wallet_provider_unavailable'
+      )
+        throw new LocalPaymasterAuthorizationUnavailable();
+      throw error;
+    }
     await this.actions.withAuthorizedCalls(record.context.principal, id, () => {
       const phase = this.load(id).phases[stage] ?? deny();
       return this.database.sponsorship.assertDispatch(
@@ -289,19 +323,23 @@ export class Safe4337SigningService {
       (state, grant) => {
         if (
           record.configurationHash !== this.configurationHash ||
-          state.deploymentBindings?.['service-v1']?.activeRevision !==
-            this.actions.revision ||
+          getRecord(state, 'deploymentBindings', 'service-v1')
+            ?.activeRevision !== this.actions.revision ||
           grant.owner !== record.source.ownerSubject ||
           ['issuer', 'subject', 'clientId'].some(
             (key) =>
               principal[key as 'issuer' | 'subject' | 'clientId'] !==
               record.source.caller[key as 'issuer' | 'subject' | 'clientId'],
           ) ||
-          state.accounts[grant.accountId].address?.toLowerCase() !==
+          getRecord(
+            state,
+            'accounts',
+            grant.accountId,
+          ).address?.toLowerCase() !==
             (
               record.source.userAccount ?? record.source.account
             ).address.toLowerCase() ||
-          fingerprint(state.supportedActions?.[id]?.approval) !==
+          fingerprint(getRecord(state, 'supportedActions', id)?.approval) !==
             fingerprint(record.source)
         )
           deny();
@@ -392,7 +430,9 @@ export class Safe4337SigningService {
         structuredClone(context),
         structuredClone(terms),
       );
-    } catch {
+    } catch (error) {
+      // Preserve already-sanitized denials; unknown transport exceptions stay private.
+      if (error instanceof WalletProviderError) throw error;
       throw new WalletProviderError('wallet_attempt_unavailable');
     }
     if (
@@ -410,7 +450,14 @@ export class Safe4337SigningService {
     if (record.funding) {
       if (!consent.funding) deny();
       await this.actions.withAuthorizedCalls(context.principal, record.id, () =>
-        this.database.sponsorship.assertFunding(record.id, consent!.funding!),
+        this.database.sponsorship.assertFunding(
+          record.id,
+          consent!.funding!,
+          applicationGasFunding(
+            this.config.sponsors,
+            context.principal.clientId,
+          ),
+        ),
       );
     }
     // Re-read current owner, claims, grant, publication and deployment after external reads.
@@ -437,6 +484,16 @@ export class Safe4337SigningService {
       throw new WalletProviderError('wallet_provider_input');
     const source = await this.source(context, id),
       previous = this.database.sponsorship.load(id);
+    if (
+      source.executionDomain &&
+      (source.executionDomain.chainId !==
+        this.config.acceptance.domain.chainId ||
+        source.executionDomain.entryPoint.toLowerCase() !==
+          this.config.acceptance.domain.entryPoint.toLowerCase() ||
+        source.executionDomain.entryPointVersion !==
+          this.config.acceptance.domain.entryPointVersion)
+    )
+      deny();
     if (previous) {
       if (
         fingerprint(previous.preparation.operation) !== fingerprint(operation)
@@ -512,7 +569,9 @@ export class Safe4337SigningService {
     >;
     try {
       consent = await this.authorizeConsent(context, structuredClone(terms));
-    } catch {
+    } catch (error) {
+      // Preserve already-sanitized denials; unknown transport exceptions stay private.
+      if (error instanceof WalletProviderError) throw error;
       throw new WalletProviderError('wallet_attempt_unavailable');
     }
     if (
@@ -569,8 +628,12 @@ export class Safe4337SigningService {
                 funding: {
                   ...consent!.funding!,
                   maximumPendingWei: fundingPolicy.maximumPendingWei,
-                  maximumPendingOperations:
-                    fundingPolicy.maximumPendingOperations,
+                  ...(fundingPolicy.maximumPendingOperations !== undefined
+                    ? {
+                        maximumPendingOperations:
+                          fundingPolicy.maximumPendingOperations,
+                      }
+                    : {}),
                   accountingOnly: lifetimeBudget === undefined,
                 },
               }
@@ -603,6 +666,7 @@ export class Safe4337SigningService {
       () => this.database.sponsorship.claim(id, stage, requestHash),
     );
     if (claim.state === 'succeeded') return claim.result;
+    let requestAuthorized = false;
     const client = createPaymasterClientV07(
       {
         ...this.config.paymaster,
@@ -617,14 +681,18 @@ export class Safe4337SigningService {
           )
             deny();
           await this.current(context, this.load(id), false);
-          return this.actions.withAuthorizedCalls(context.principal, id, () =>
-            this.database.sponsorship.assertDispatch(
-              id,
-              stage,
-              claim.token,
-              requestHash,
-            ),
+          requestAuthorized = await this.actions.withAuthorizedCalls(
+            context.principal,
+            id,
+            () =>
+              this.database.sponsorship.assertDispatch(
+                id,
+                stage,
+                claim.token,
+                requestHash,
+              ),
           );
+          return requestAuthorized;
         },
       },
       this.request,
@@ -642,7 +710,17 @@ export class Safe4337SigningService {
       this.database.sponsorship.complete(id, stage, claim.token, result);
       return result;
     } catch (error) {
-      this.database.sponsorship.complete(id, stage, claim.token, null);
+      if (!requestAuthorized) {
+        // The client requires authorization before invoking its transport.
+        this.database.sponsorship.releaseUndispatched(id, stage, claim.token);
+        if (error instanceof WalletProviderError)
+          throw new WalletProviderError(error.code, 'not_dispatched');
+      } else if (
+        this.config.paymaster.url === localPaymasterUrl &&
+        error instanceof LocalPaymasterAuthorizationUnavailable
+      )
+        this.database.sponsorship.releaseUndispatched(id, stage, claim.token);
+      else this.database.sponsorship.complete(id, stage, claim.token, null);
       throw error;
     }
   }
@@ -798,7 +876,7 @@ export class Safe4337SigningService {
         initialSafeOwnerPolicy(record.source.account.address),
     );
     await this.actions.withAuthorizedCalls(context.principal, id, (state) => {
-      const latest = state.sponsorships?.[id] ?? deny();
+      const latest = getRecord(state, 'sponsorships', id) ?? deny();
       if (latest.signatureCollection) {
         if (
           fingerprint(latest.signatureCollection.action) !==
@@ -808,9 +886,12 @@ export class Safe4337SigningService {
           deny();
       } else
         latest.signatureCollection = {
-          batchId: Object.values(state.userOperationBatches ?? {}).find(
-            (batch) => batch.operationId === id,
-          )?.metadata.id,
+          batchId: matchingRecords(
+            state,
+            'userOperationBatches',
+            'operationId',
+            id,
+          ).find((batch) => batch.operationId === id)?.metadata.id,
           scanFromBlock,
           calls: this.terms(record).preparation.intent.calls,
           action:
@@ -880,7 +961,8 @@ export class Safe4337SigningService {
       throw new WalletProviderError('wallet_provider_input');
     }
     await this.actions.withAuthorizedCalls(context.principal, id, (state) => {
-      const current = state.sponsorships?.[id]?.signatureCollection ?? deny();
+      const current =
+        getRecord(state, 'sponsorships', id)?.signatureCollection ?? deny();
       if (
         current.state !== 'collecting' ||
         fingerprint(current.action) !== fingerprint(collection.action) ||
@@ -902,10 +984,10 @@ export class Safe4337SigningService {
     }
     await this.current(context, record);
     await this.actions.withAuthorizedCalls(context.principal, id, (state) => {
-      if (state.userOperationExecutions?.[id]?.dispatch)
+      if (getRecord(state, 'userOperationExecutions', id)?.dispatch)
         throw new WalletProviderError('wallet_attempt_conflict');
       const collection =
-        state.sponsorships?.[id]?.signatureCollection ?? deny();
+        getRecord(state, 'sponsorships', id)?.signatureCollection ?? deny();
       collection.state = 'cancelled';
     });
     return this.collectionView(this.load(id));
@@ -967,7 +1049,7 @@ export class Safe4337SigningService {
       { owner: authority.account.address, signature },
     ];
     await this.actions.withAuthorizedCalls(context.principal, id, (state) => {
-      const current = state.sponsorships?.[id]?.signatureCollection;
+      const current = getRecord(state, 'sponsorships', id)?.signatureCollection;
       if (current?.state === 'cancelled') deny();
       if (current) current.signatures[policy.providerSigner] = signature;
     });
