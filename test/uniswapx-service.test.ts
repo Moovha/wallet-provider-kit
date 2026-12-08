@@ -9,6 +9,7 @@ async function fixture(permission = true, transfers = false) {
   return f;
 }
 afterEach(async () => {
+  vi.useRealTimers();
   for (const f of fixtures.splice(0)) await f.close();
 });
 describe('durable exact-order provider signing', () => {
@@ -332,6 +333,100 @@ it('keeps one lifetime input budget across different transfer recipients', async
 });
 
 describe('complete order RPC proof failover', () => {
+  it('restarts the final proof when ERC-1271 is throttled without signing or posting twice', async () => {
+    const f = await fixture();
+    vi.mocked(f.runtime.rpcEndpoints).mockResolvedValue([
+      'https://limited.example.test',
+      'https://healthy.example.test',
+    ]);
+    const send = f.send.getMockImplementation()!;
+    f.send.mockImplementation(async (url, init) => {
+      const body = JSON.parse(String(init?.body));
+      if (
+        String(url) === 'https://limited.example.test' &&
+        body.method === 'eth_call' &&
+        body.params[0].data.startsWith('0x1626ba7e')
+      )
+        return new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            error: { code: -32005, message: 'rate limit' },
+          }),
+          { status: 429 },
+        );
+      return send(url, init);
+    });
+    expect(
+      (await f.service.submit(f.context, f.accountId, f.quote())).status,
+    ).toBe('open');
+    expect(f.state.signs).toBe(1);
+    expect(f.state.posts).toBe(1);
+    const methods = f.send.mock.calls
+      .filter(([url]) => String(url) === 'https://healthy.example.test')
+      .map(([, init]) => JSON.parse(String(init?.body)).method);
+    expect(methods).toContain('eth_chainId');
+    expect(methods).toContain('eth_getCode');
+  });
+  it('retains a signature across a final-proof outage and resumes without a new signing attempt', async () => {
+    const f = await fixture();
+    let unavailable = true;
+    const send = f.send.getMockImplementation()!;
+    f.send.mockImplementation(async (url, init) => {
+      const body = JSON.parse(String(init?.body));
+      if (
+        unavailable &&
+        body.method === 'eth_call' &&
+        body.params[0].data.startsWith('0x1626ba7e')
+      )
+        return new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            error: { code: -32005, message: 'rate limit' },
+          }),
+          { status: 429 },
+        );
+      return send(url, init);
+    });
+    await expect(
+      f.service.submit(f.context, f.accountId, f.quote()),
+    ).rejects.toThrow('wallet_provider_unavailable');
+    expect(f.state.signs).toBe(1);
+    expect(f.state.posts).toBe(0);
+    unavailable = false;
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.now() + 5000);
+    await f.restart();
+    await f.service.runOnce();
+    expect(f.state.signs).toBe(1);
+    expect(f.state.posts).toBe(1);
+  });
+  it('never posts when the pinned Safe rejects the retained signature', async () => {
+    const f = await fixture();
+    const send = f.send.getMockImplementation()!;
+    f.send.mockImplementation(async (url, init) => {
+      const body = JSON.parse(String(init?.body));
+      if (
+        body.method === 'eth_call' &&
+        body.params[0].data.startsWith('0x1626ba7e')
+      )
+        return new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            result: '0x' + '0'.repeat(64),
+          }),
+        );
+      return send(url, init);
+    });
+    await expect(
+      f.service.submit(f.context, f.accountId, f.quote()),
+    ).rejects.toThrow('wallet_authorization_denied');
+    await f.service.runOnce();
+    expect(f.state.signs).toBe(1);
+    expect(f.state.posts).toBe(0);
+  });
   it('restarts verification on a healthy endpoint after code reads are throttled, with one signature and POST', async () => {
     const f = await fixture();
     vi.mocked(f.runtime.rpcEndpoints).mockResolvedValue([

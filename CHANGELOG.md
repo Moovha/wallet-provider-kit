@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Check Safe ERC-1271 signatures inside the final pooled dispatch proof. Retain
+  encrypted signatures before read-only validation so an RPC outage can recover
+  without another signing attempt; rejected signatures never reach public posting.
+
 - Retain bounded UniswapX submission diagnostics in order receipts without
   free-form errors, credentials or signatures. Unknown dispatch is never reposted.
 - Discover public order acceptance after a lost response without treating an API

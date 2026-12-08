@@ -359,6 +359,7 @@ export class UniswapXOrderService {
     principal: VerifiedPrincipal,
     accountId: string,
     review: UniswapXOrderReview,
+    signature?: string,
   ) {
     const applicationId = runtimeApplicationId(
       principal.issuer,
@@ -496,6 +497,15 @@ export class UniswapXOrderService {
               this.policy.pricePolicy,
               review,
             );
+      if (signature) {
+        const valid = await call(
+          safeAbi,
+          wallet.binding.address,
+          'isValidSignature',
+          [review.permit2Digest, signature],
+        );
+        if (valid[0] !== '0x1626ba7e') deny();
+      }
       const latest = (await reader.call('eth_getBlockByNumber', [
         '0x' + snapshot.number.toString(16),
         false,
@@ -830,22 +840,6 @@ export class UniswapXOrderService {
         )
       )
         deny();
-      const valid = safeAbi.decodeFunctionResult(
-        'isValidSignature',
-        String(
-          await verified.reader.call('eth_call', [
-            {
-              to: review.swapper,
-              data: safeAbi.encodeFunctionData('isValidSignature', [
-                review.permit2Digest,
-                signature,
-              ]),
-            },
-            'latest',
-          ]),
-        ),
-      );
-      if (valid[0] !== '0x1626ba7e') deny();
     } catch (error) {
       await this.onboarding.store.transaction((state) => {
         const saved = getRecord(state, 'uniswapXOrders', retained.plan.id);
@@ -889,12 +883,6 @@ export class UniswapXOrderService {
       ) !== fingerprint(record.plan.review)
     )
       deny();
-    const verified = await this.verify(
-      record.plan.context.principal,
-      record.plan.accountId,
-      record.plan.review,
-    );
-    if (verified.allowance < BigInt(record.plan.review.amountInUnits)) return;
     const { sealed: _sealed, ...metadata } = record.signature;
     if (
       fingerprint(metadata) !==
@@ -911,6 +899,13 @@ export class UniswapXOrderService {
       )
     )
       deny();
+    const verified = await this.verify(
+      record.plan.context.principal,
+      record.plan.accountId,
+      record.plan.review,
+      signature,
+    );
+    if (verified.allowance < BigInt(record.plan.review.amountInUnits)) return;
     const canDispatch = await this.current(
       record.plan.context.principal,
       record.plan.accountId,
