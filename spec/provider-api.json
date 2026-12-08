@@ -10532,7 +10532,10 @@
                           "maximum": 599
                         },
                         "upstream_code": { "type": "string", "maxLength": 80 },
-                        "request_id": { "type": "string", "format": "uuid" },
+                        "request_id": {
+                          "type": "string",
+                          "pattern": "^(?:[a-fA-F0-9]{32}|[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12})$"
+                        },
                         "revert_selector": {
                           "type": "string",
                           "pattern": "^0x[a-f0-9]{8}$"
@@ -11120,7 +11123,10 @@
                           "maximum": 599
                         },
                         "upstream_code": { "type": "string", "maxLength": 80 },
-                        "request_id": { "type": "string", "format": "uuid" },
+                        "request_id": {
+                          "type": "string",
+                          "pattern": "^(?:[a-fA-F0-9]{32}|[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12})$"
+                        },
                         "revert_selector": {
                           "type": "string",
                           "pattern": "^0x[a-f0-9]{8}$"

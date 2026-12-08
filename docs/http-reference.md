@@ -5483,7 +5483,7 @@ Success response schema:
         },
         "request_id": {
           "type": "string",
-          "format": "uuid"
+          "pattern": "^(?:[a-fA-F0-9]{32}|[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12})$"
         },
         "revert_selector": {
           "type": "string",
@@ -5838,7 +5838,7 @@ Success response schema:
         },
         "request_id": {
           "type": "string",
-          "format": "uuid"
+          "pattern": "^(?:[a-fA-F0-9]{32}|[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12})$"
         },
         "revert_selector": {
           "type": "string",

@@ -61,39 +61,44 @@ it('fails missing credentials without sending or exposing credential errors', as
   ).rejects.toThrow('wallet_provider_unavailable');
   expect(send).not.toHaveBeenCalled();
 });
-it('retains bounded upstream failure facts without bodies, signatures or free-form text', async () => {
-  const requestId = 'c5550f58-9b9a-41b0-8dbd-9dbc94d33f55';
-  const send = vi.fn<typeof fetch>(
-    async () =>
-      new Response(
-        JSON.stringify({
-          errorCode: 'OrderValidationError',
-          requestId,
-          detail:
-            'Onchain validation failed: InvalidSignature secret-url-and-signature',
-          signature,
-          apiKey: 'never-retain-this',
-        }),
-        { status: 400 },
-      ),
-  );
-  const error = await new UniswapXTransport(
-    () => 'offline-placeholder-key',
-    send,
-  )
-    .post({}, signature, hash)
-    .catch((error) => error);
-  expect(error.diagnostic).toEqual({
-    reason: 'signature_invalid',
-    http_status: 400,
-    upstream_code: 'OrderValidationError',
-    request_id: requestId,
-  });
-  expect(JSON.stringify(error)).not.toMatch(
-    /never-retain|secret-url|1111111111/,
-  );
-  expect(send).toHaveBeenCalledTimes(1);
-});
+it.each([
+  'c5550f58-9b9a-41b0-8dbd-9dbc94d33f55',
+  'c2b20e52808e5cf16f14e39c3f8fcc1a',
+])(
+  'retains bounded upstream failure facts and request ID %s without private text',
+  async (requestId) => {
+    const send = vi.fn<typeof fetch>(
+      async () =>
+        new Response(
+          JSON.stringify({
+            errorCode: 'OrderValidationError',
+            requestId,
+            detail:
+              'Onchain validation failed: InvalidSignature secret-url-and-signature',
+            signature,
+            apiKey: 'never-retain-this',
+          }),
+          { status: 400 },
+        ),
+    );
+    const error = await new UniswapXTransport(
+      () => 'offline-placeholder-key',
+      send,
+    )
+      .post({}, signature, hash)
+      .catch((error) => error);
+    expect(error.diagnostic).toEqual({
+      reason: 'signature_invalid',
+      http_status: 400,
+      upstream_code: 'OrderValidationError',
+      request_id: requestId,
+    });
+    expect(JSON.stringify(error)).not.toMatch(
+      /never-retain|secret-url|1111111111/,
+    );
+    expect(send).toHaveBeenCalledTimes(1);
+  },
+);
 it('retains HTTP status for non-JSON errors and distinguishes lost responses from timeouts', async () => {
   const send = vi.fn<typeof fetch>(
     async () => new Response('private proxy response', { status: 503 }),

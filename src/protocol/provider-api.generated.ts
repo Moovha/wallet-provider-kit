@@ -7616,7 +7616,6 @@ export interface operations {
                             reason: "credentials" | "timeout" | "transport" | "http_error" | "response_invalid" | "signature_invalid" | "cosignature_invalid" | "insufficient_allowance" | "insufficient_funds" | "nonce_used" | "expired" | "not_fillable" | "request_invalid" | "rate_limited" | "compliance" | "upstream_unavailable" | "no_firm_quote";
                             http_status?: number;
                             upstream_code?: string;
-                            /** Format: uuid */
                             request_id?: string;
                             revert_selector?: string;
                         };
@@ -7885,7 +7884,6 @@ export interface operations {
                             reason: "credentials" | "timeout" | "transport" | "http_error" | "response_invalid" | "signature_invalid" | "cosignature_invalid" | "insufficient_allowance" | "insufficient_funds" | "nonce_used" | "expired" | "not_fillable" | "request_invalid" | "rate_limited" | "compliance" | "upstream_unavailable" | "no_firm_quote";
                             http_status?: number;
                             upstream_code?: string;
-                            /** Format: uuid */
                             request_id?: string;
                             revert_selector?: string;
                         };

@@ -1,5 +1,7 @@
 import { WalletProviderError } from '../domain/signing.js';
 import { hashBaseUniswapXV3Order } from './uniswapx-v3.js';
+export const submissionRequestIdPattern =
+  '^(?:[a-fA-F0-9]{32}|[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12})$';
 export const submissionFailureReasons = [
   'credentials',
   'timeout',
@@ -90,9 +92,7 @@ function submissionDiagnostic(
       ? { upstream_code: value.errorCode }
       : {}),
     ...(typeof value.requestId === 'string' &&
-    /^[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}$/.test(
-      value.requestId,
-    )
+    new RegExp(submissionRequestIdPattern).test(value.requestId)
       ? { request_id: value.requestId }
       : {}),
     ...(selector ? { revert_selector: selector.toLowerCase() } : {}),
