@@ -2,6 +2,7 @@ import {
   matchingRecords,
   recordPage,
   appendAudit,
+  revokeGrant,
   getRecord,
 } from '../onboarding/records.js';
 import { providerNetwork, type ProviderNetwork } from '../networks.js';
@@ -70,6 +71,7 @@ export interface ManagementState {
     policyBinding?: (UserCheckSettings & { revision: number }) | null;
   };
   execution?: Partial<Record<ProviderNetwork, NetworkExecutionSetting>>;
+  executionAuthorityRevisions?: Partial<Record<ProviderNetwork, number>>;
   identities: Record<string, ManagedIdentity>;
 }
 const hash = (value: string) =>
@@ -472,7 +474,7 @@ export class ManagementService {
           }
           for (const grant of Object.values(s.grants)) {
             if (grant.state !== 'revoked') revokedGrants++;
-            grant.state = 'revoked';
+            revokeGrant(s, grant, 'user_checks_tightened');
           }
         }
         appendAudit(s, {
@@ -609,12 +611,22 @@ export class ManagementService {
         values.recoveryAcceptance !== before.recoveryAcceptance;
       const next = { ...values, revision: before.revision + (changed ? 1 : 0) };
       if (changed) {
+        const authorityRevision =
+          management.executionAuthorityRevisions?.[network] ?? before.revision;
+        (management.executionAuthorityRevisions ??= {})[network] =
+          authorityRevision + (values.enabled !== before.enabled ? 1 : 0);
         (management.execution ??= {})[network] = next;
         appendAudit(state, {
           at: this.now(),
           event: 'network_execution_changed',
           resource: hash(network),
           revision: String(next.revision),
+          impact: {
+            invalidatedRequests: 0,
+            revokedGrants: 0,
+            authorityChanged: values.enabled !== before.enabled,
+            authorityRevision: management.executionAuthorityRevisions[network],
+          },
         });
       }
       commands[commandKey] = { hash: digest, result: next, at: this.now() };
@@ -1161,7 +1173,11 @@ export class ManagementService {
               if (request.grantId && getRecord(s, 'grants', request.grantId)) {
                 if (getRecord(s, 'grants', request.grantId).state !== 'revoked')
                   revokedGrants.add(request.grantId);
-                getRecord(s, 'grants', request.grantId).state = 'revoked';
+                revokeGrant(
+                  s,
+                  getRecord(s, 'grants', request.grantId),
+                  'application_authority_changed',
+                );
               }
             }
           }
@@ -1184,7 +1200,7 @@ export class ManagementService {
             grant.caller.issuer === this.issuer
           ) {
             if (grant.state !== 'revoked') revokedGrants.add(grant.id);
-            grant.state = 'revoked';
+            revokeGrant(s, grant, 'application_authority_changed');
           }
         appendAudit(s, {
           at: this.now(),

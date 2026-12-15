@@ -140,7 +140,13 @@ export function currentRuntimePolicy(
     if (!execution.enabled) deny();
     policy.application_resources_hash = canonicalHash([
       policy.application_resources_hash ?? null,
-      { network: policy.chain_id, execution_revision: execution.revision },
+      {
+        network: policy.chain_id,
+        execution_revision:
+          state.management?.provider?.executionAuthorityRevisions?.[
+            networkForChain(policy.chain_id)
+          ] ?? execution.revision,
+      },
     ]);
   }
   const snapshot = {

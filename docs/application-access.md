@@ -53,7 +53,12 @@ this does not perform identity checks or refresh their timestamp. Nonempty requi
 check presence, not country eligibility or arbitrary risk rules. The built-in
 age and access controls accept 1–365 days. More complex acceptance rules require
 a reviewed [host integration](provider-guide.md). Changing policy invalidates old
-grants; applications must read the current terms and obtain fresh consent.
+consent; applications must read the current terms and obtain fresh consent.
+Deployment policy mismatches report `policy_changed` and deny affected signing
+without converting the grant into a permanent revocation. Trusted managed renewal
+can obtain current consent under its existing agreement. Explicit withdrawals,
+account suspensions and revoked grants remain blocked and cannot be revived by
+restarting or managed renewal.
 
 </details>
 

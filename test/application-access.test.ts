@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { OnboardingService } from '../src/onboarding/service.js';
+import { recordAccessPolicyChanges } from '../src/deployment/access-policy.js';
 import { createFileOnboardingStore } from '../src/onboarding/file-store.js';
 import { createServer } from '../src/service/server.js';
 import { EmbeddedWalletService } from '../src/domain/embedded-wallet.js';
@@ -645,9 +646,28 @@ it('renews operator-managed access across policy changes and retains the origina
     undefined,
     'b'.repeat(64),
   );
+  await f.store.transaction((state) => {
+    recordAccessPolicyChanges(state, changed.policy.revision, () =>
+      'b'.repeat(64),
+    );
+    expect(state.grants[first.grant_id!].state).toBe('active');
+    expect(state.audit.at(-1)).toMatchObject({
+      event: 'access_policy_changed',
+      resource: first.grant_id,
+      reason: 'action_policy_changed',
+    });
+  });
   expect((await changed.read(context(), first.request_id)).status).toBe(
     'policy_changed',
   );
+  await expect(
+    changed.withAccountAccess(
+      context().principal,
+      first.account_id!,
+      'contracts:request',
+      () => true,
+    ),
+  ).rejects.toMatchObject({ code: 'wallet_authorization_denied' });
   const ctx = context();
   const renewed = await changed.renewManaged(
     ctx,
@@ -658,6 +678,14 @@ it('renews operator-managed access across policy changes and retains the origina
   expect(renewed.account_id).toBe(first.account_id);
   expect(renewed.managed_authorization?.sourceRequestId).toBe(first.request_id);
   expect(renewed.consent?.reference).toBe(first.consent?.reference);
+  await expect(
+    changed.withAccountAccess(
+      context().principal,
+      renewed.account_id!,
+      'contracts:request',
+      () => true,
+    ),
+  ).resolves.toBe(true);
   expect(
     await changed.renewManaged(ctx, first.request_id, input.user!.id),
   ).toEqual(renewed);

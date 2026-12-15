@@ -17,6 +17,17 @@ each probe means.
 Assign responsibility for unavailable services, expiring access, low network-fee
 balances and requests with uncertain outcomes. Keep private recovery records and
 original request IDs so the team can investigate without repeating effects.
+
+Monitor the structured `provider_authority_changed` warning on standard error.
+It reports committed policy invalidations and grant revocations by reason and
+count, without wallet or application identifiers. The private audit retains each
+affected grant and its reason; policy changes include previous and expected
+revisions. Rolled-back storage work does not emit this warning. Route the warning
+to your operational alerting system and use the audit for investigation.
+
+Changing backend/recovery acceptance references preserves existing execution
+authority when the network's enabled state is unchanged. Disabling and enabling
+execution still changes its authority binding and requires current consent.
 [Backups and maintenance](provider-maintenance.md) cover recovery planning.
 
 Your developer should monitor RPC availability, finality lag, unknown dispatches,

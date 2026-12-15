@@ -3,6 +3,7 @@ import {
   getRecord,
   putRecord,
   appendAudit,
+  revokeGrant,
   removeRecord,
 } from './records.js';
 import { randomUUID } from 'node:crypto';
@@ -239,7 +240,8 @@ export function patchAccountKyc(
   ))
     if (owned.owner === account.owner) owned.acceptedUntil = 0;
   for (const grant of matchingRecords(state, 'grants', 'owner', account.owner))
-    if (grant.owner === account.owner) grant.state = 'revoked';
+    if (grant.owner === account.owner)
+      revokeGrant(state, grant, 'identity_changed');
   for (const request of matchingRecords(
     state,
     'requests',

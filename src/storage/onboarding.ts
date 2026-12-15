@@ -5,6 +5,7 @@ import {
   type CollectionName,
 } from '../onboarding/records.js';
 import { RecordIndexes } from './record-index.js';
+import { reportAuthorityChanges } from '../onboarding/authority-alerts.js';
 import { sharedCollections, scopedCollection } from './network-scope.js';
 export { scopedCollection } from './network-scope.js';
 import { providerNetwork, type ProviderNetwork } from '../networks.js';
@@ -129,6 +130,7 @@ export function sqliteOnboardingStore(
       ).transaction(operation),
     async transaction<T>(operation: (state: ProviderState) => T): Promise<T> {
       let detached!: T;
+      const authorityEvents: ProviderState['audit'] = [];
       connection.transaction(() => {
         const indexes = new RecordIndexes(connection);
         const state = {
@@ -569,12 +571,20 @@ export function sqliteOnboardingStore(
         }
         for (const event of originalAudit
           ? state.audit.slice(originalAudit.length)
-          : pendingAudit)
+          : pendingAudit) {
           connection.run(
             'INSERT INTO onboarding_audit(record) VALUES(?)',
             JSON.stringify(network ? { ...event, network } : event),
           );
+          if (
+            ['access_policy_changed', 'grant_authority_revoked'].includes(
+              event.event,
+            )
+          )
+            authorityEvents.push(event);
+        }
       }, readOnly);
+      reportAuthorityChanges(authorityEvents);
       return detached;
     },
   };

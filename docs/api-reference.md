@@ -1877,6 +1877,9 @@ export interface ProviderState {
     resource: string;
     revision: string;
     actor?: string;
+    reason?: string;
+    previous_revision?: string;
+    next_revision?: string;
     impact?: {
       invalidatedRequests: number;
       revokedGrants: number;
@@ -1889,6 +1892,8 @@ export interface ProviderState {
         before: UserCheckSettings;
         after: UserCheckSettings;
       };
+      authorityChanged?: boolean;
+      authorityRevision?: number;
     };
   }[];
 }

@@ -94,7 +94,7 @@ it.each([false, true])(
   },
 );
 
-it('preserves current application-specific consent across activation changes while revoking stale policy and retaining withdrawals', async () => {
+it('preserves current consent and reports stale policy across restarts while retaining withdrawals', async () => {
   const { OnboardingService } = await import('../src/onboarding/service.js');
   const { fingerprint } = await import('../src/onboarding/policy.js');
   const { canonicalHash } = await import('../src/domain/canonical.js');
@@ -208,7 +208,21 @@ it('preserves current application-specific consent across activation changes whi
             Object.entries(state.grants).map(([id, g]) => [id, g.state]),
           ),
         ),
-      ).toEqual({ current: 'active', stale: 'revoked', withdrawn: 'revoked' });
+      ).toEqual({ current: 'active', stale: 'active', withdrawn: 'revoked' });
+      expect(
+        await stored.onboardingStore.transaction((state) =>
+          state.audit.filter(
+            (event) =>
+              event.event === 'access_policy_changed' &&
+              event.resource === 'stale',
+          ),
+        ),
+      ).toContainEqual(
+        expect.objectContaining({
+          reason: 'action_policy_changed',
+          previous_revision: 'obsolete',
+        }),
+      );
     } finally {
       stored.close();
     }

@@ -1,4 +1,5 @@
 import { transitionMatches } from '../sponsorship/execution-transition.js';
+import { recordAccessPolicyChanges } from './access-policy.js';
 import { loadOrderPricePolicyAdapter } from '../orders/application-price-policy.js';
 import { readState } from '../onboarding/record-pages.js';
 import { appendAudit, getRecord } from '../onboarding/records.js';
@@ -379,39 +380,23 @@ async function createNetworkContext(
       for (const record of Object.values(state.supportedActions ?? {})) {
         if (record.revision !== activeRevision) record.status = 'denied';
       }
-      for (const grant of Object.values(state.grants)) {
-        let actionPolicyCurrent = true;
-        if (
-          grant.permissions.some((permission) =>
-            ['contracts:request', 'orders:authorize'].includes(permission),
-          )
-        ) {
-          try {
-            const expected = onboarding!.runtimeContracts
-              ? fingerprint([
-                  actionPolicyRevision,
-                  currentRuntimePolicy(state, grant.caller),
-                ])
-              : actionPolicyRevision;
-            const orderExpected = grant.permissions.includes('orders:authorize')
-              ? config.uniswapXOrders &&
-                fingerprint([
-                  'uniswapx-v3-order-v1',
-                  expected,
-                  config.uniswapXOrders.policy,
-                ])
-              : expected;
-            actionPolicyCurrent = grant.actionPolicyRevision === orderExpected;
-          } catch {
-            actionPolicyCurrent = false;
-          }
-        }
-        if (
-          grant.revision !== onboarding!.policy.revision ||
-          !actionPolicyCurrent
-        )
-          grant.state = 'revoked';
-      }
+      recordAccessPolicyChanges(state, onboarding!.policy.revision, (grant) => {
+        const expected = onboarding!.runtimeContracts
+          ? fingerprint([
+              actionPolicyRevision,
+              currentRuntimePolicy(state, grant.caller),
+            ])
+          : actionPolicyRevision;
+        const orderExpected = grant.permissions.includes('orders:authorize')
+          ? config.uniswapXOrders &&
+            fingerprint([
+              'uniswapx-v3-order-v1',
+              expected,
+              config.uniswapXOrders.policy,
+            ])
+          : expected;
+        return orderExpected;
+      });
       appendAudit(state, {
         at: Date.now(),
         event: 'configured_policy_activated',

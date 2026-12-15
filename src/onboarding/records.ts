@@ -1,4 +1,20 @@
-import type { ProviderState } from './types.js';
+import type { AccessGrant, ProviderState } from './types.js';
+
+export function revokeGrant(
+  state: ProviderState,
+  grant: AccessGrant,
+  reason: string,
+) {
+  if (grant.state === 'revoked') return;
+  grant.state = 'revoked';
+  appendAudit(state, {
+    at: Date.now(),
+    event: 'grant_authority_revoked',
+    resource: grant.id,
+    revision: grant.revision,
+    reason,
+  });
+}
 
 export type CollectionName = Exclude<keyof ProviderState, 'format' | 'audit'>;
 export type CollectionRow<C extends CollectionName> =

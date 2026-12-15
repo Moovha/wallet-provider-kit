@@ -7,6 +7,7 @@ import {
   matchingRecords,
   matchingEntries,
   appendAudit,
+  revokeGrant,
   getRecord,
   putRecord,
 } from './records.js';
@@ -1144,7 +1145,7 @@ export class OnboardingService {
           requestPerson(request) &&
         previous.state !== 'revoked'
       ) {
-        previous.state = 'revoked';
+        revokeGrant(state, previous, 'access_superseded');
         audit(state, 'access_superseded', previous.id, this.policy.revision);
       }
     }
@@ -1187,7 +1188,11 @@ export class OnboardingService {
       if (!approve) {
         request.denied = true;
         if (request.grantId)
-          getRecord(state, 'grants', request.grantId).state = 'revoked';
+          revokeGrant(
+            state,
+            getRecord(state, 'grants', request.grantId),
+            'owner_declined',
+          );
       } else if (!request.consent)
         request.consent = {
           at: Date.now(),
@@ -1524,7 +1529,8 @@ export class OnboardingService {
       if (!account) deny();
       account.status = 'suspended';
       for (const grant of matchingRecords(state, 'grants', 'accountId', id))
-        if (grant.accountId === id) grant.state = 'revoked';
+        if (grant.accountId === id)
+          revokeGrant(state, grant, 'account_suspended');
       audit(state, 'provider_suspended_account', id, this.policy.revision);
     });
   }
@@ -2197,7 +2203,11 @@ export class OnboardingService {
           ) {
             request.denied = true;
             if (request.grantId)
-              getRecord(state, 'grants', request.grantId).state = 'revoked';
+              revokeGrant(
+                state,
+                getRecord(state, 'grants', request.grantId),
+                'membership_changed',
+              );
           }
         audit(
           state,
@@ -2255,7 +2265,7 @@ export class OnboardingService {
             getRecord(state, 'requests', related.requestId)?.input.user?.consent
               .reference === reference)
         ) {
-          related.state = 'revoked';
+          revokeGrant(state, related, 'application_withdrawal');
           related.withdrawnAt ??= withdrawnAt;
         }
       }
@@ -2330,10 +2340,12 @@ export class OnboardingService {
       const grant = getRecord(state, 'grants', id);
       if (!grant || (owner && grant.owner !== owner)) deny();
       if (grant.state === 'revoked' && stateValue !== 'revoked') deny();
-      grant.state = stateValue;
+      if (stateValue === 'revoked')
+        revokeGrant(state, grant, 'explicit_withdrawal');
+      else grant.state = stateValue;
       if (stateValue === 'revoked') grant.withdrawnAt ??= Date.now();
       audit(state, 'access_' + stateValue, id, this.policy.revision);
-      return { grant_id: id, status: grant.state };
+      return { grant_id: id, status: stateValue };
     });
   }
   /** Use on an existing financial authority; exact-action approval still belongs to that authority. */
