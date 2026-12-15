@@ -7,7 +7,8 @@ import {
 } from './deployment/config.js';
 import { createAuthenticator } from './service/auth.js';
 import { createServer } from './service/server.js';
-import { startTelemetry } from './service/telemetry.js';
+import { observeProviderStorage, startTelemetry } from './service/telemetry.js';
+import { resolve } from 'node:path';
 
 async function main() {
   if (
@@ -31,8 +32,9 @@ async function main() {
   const port = Number(loaded?.config.http?.port ?? process.env.PORT ?? 8080);
   if (!Number.isInteger(port) || port < 1 || port > 65535)
     throw new Error('Invalid port');
+  const telemetryEndpoint = process.env.OTEL_EXPORTER_OTLP_ENDPOINT;
   const telemetry = startTelemetry(
-    process.env.OTEL_EXPORTER_OTLP_ENDPOINT,
+    telemetryEndpoint,
     process.env.NODE_ENV !== 'production' &&
       process.env.OTEL_ALLOW_INSECURE_DEVELOPMENT === 'true',
   );
@@ -48,6 +50,12 @@ async function main() {
           : undefined,
         documentation: process.env.API_DOCUMENTATION !== 'false',
       });
+  const stopStorageObservation =
+    loaded && telemetryEndpoint
+      ? observeProviderStorage(
+          resolve(loaded.directory, loaded.config.storage.directory),
+        )
+      : undefined;
   // The CLI deliberately has no durable authority. Providers compose createServer
   // with their reviewed authority/service; credentials alone cannot enable signing.
   await app.listen({
@@ -62,6 +70,7 @@ async function main() {
     if (closing) return;
     closing = true;
     const timeout = setTimeout(() => process.exit(1), 10000).unref();
+    stopStorageObservation?.();
     await app.close();
     await telemetry.shutdown();
     clearTimeout(timeout);

@@ -1,5 +1,9 @@
 import { WalletProviderError } from '../domain/signing.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import {
+  resolveRpcScheduling,
+  type RpcSchedulingConfiguration,
+} from './rpc-scheduling.js';
 
 const backgroundReads = new AsyncLocalStorage<boolean>();
 export function isBackgroundRpcRead() {
@@ -22,6 +26,27 @@ export function bindRpcTransport(transport: typeof fetch, base: typeof fetch) {
 
 /** Shared across application observers using the same transport and exact endpoint. */
 export class RpcCapacity {
+  private options: Required<RpcSchedulingConfiguration>;
+  private rejected = 0;
+  private expired = 0;
+  constructor(options: RpcSchedulingConfiguration = {}) {
+    this.options = resolveRpcScheduling(options);
+  }
+  configure(options: RpcSchedulingConfiguration) {
+    this.options = resolveRpcScheduling(options);
+    this.resumeWaiting();
+  }
+  get status() {
+    return {
+      active: this.active,
+      backgroundActive: this.backgroundActive,
+      waiting: this.waiting.length,
+      backgroundWaiting: this.waiting.filter((entry) => entry.background)
+        .length,
+      rejected: this.rejected,
+      expired: this.expired,
+    };
+  }
   private genesis?: { key: string; expiresAt: number };
   private checkingGenesis?: { key: string; promise: Promise<void> };
   private identityEpoch = 0;
@@ -55,20 +80,61 @@ export class RpcCapacity {
   }
   private readonly feed = new Map<
     string,
-    { value: unknown; expiresAt: number }
+    {
+      value: unknown;
+      createdAt: number;
+      createdMonotonicAt: number;
+      ttl: number;
+      version: number;
+    }
   >();
+  private feedVersion = 0;
   async feedRead(key: string, ttl: number, work: () => Promise<unknown>) {
+    return (await this.feedSample(key, ttl, work)).value;
+  }
+  isFeedSampleCurrent(key: string, version: number, maximumAge?: number) {
     const cached = this.feed.get(key);
-    if (cached && cached.expiresAt > Date.now())
-      return structuredClone(cached.value);
+    return (
+      !!cached &&
+      cached.version === version &&
+      this.freshFeed(cached, maximumAge)
+    );
+  }
+  invalidateFeedSample(key: string, version: number) {
+    if (this.feed.get(key)?.version === version) this.feed.delete(key);
+  }
+  private freshFeed(
+    cached: { createdAt: number; createdMonotonicAt: number; ttl: number },
+    maximumAge = cached.ttl,
+  ) {
+    const now = Date.now();
+    const ttl = Math.min(cached.ttl, maximumAge);
+    return (
+      cached.createdAt <= now &&
+      cached.createdAt + ttl > now &&
+      cached.createdMonotonicAt + ttl > performance.now()
+    );
+  }
+  async feedSample(
+    key: string,
+    ttl: number,
+    work: () => Promise<unknown>,
+  ): Promise<{ value: unknown; version: number }> {
+    const cached = this.feed.get(key);
+    if (cached && this.freshFeed(cached, ttl))
+      return { value: structuredClone(cached.value), version: cached.version };
     return this.shareRead('feed:' + key, async () => {
       const value = await work();
+      const version = ++this.feedVersion;
       this.feed.set(key, {
         value: structuredClone(value),
-        expiresAt: Date.now() + ttl,
+        createdAt: Date.now(),
+        createdMonotonicAt: performance.now(),
+        ttl,
+        version,
       });
-      return value;
-    });
+      return { value, version };
+    }) as Promise<{ value: unknown; version: number }>;
   }
   private latency?: number;
   lastReadAt = 0;
@@ -96,7 +162,9 @@ export class RpcCapacity {
     return structuredClone(await pending);
   }
   retryAfter = 0;
-  readonly maximumConcurrentReads = 8;
+  get maximumConcurrentReads() {
+    return this.options.maximumConcurrentReads;
+  }
   private active = 0;
   private backgroundActive = 0;
   private readFailures = 0;
@@ -132,15 +200,19 @@ export class RpcCapacity {
     const background = isBackgroundRpcRead();
     if (
       this.active >= this.maximumConcurrentReads ||
-      (background && this.backgroundActive >= 2) ||
+      (background &&
+        this.backgroundActive >= this.options.maximumBackgroundReads) ||
       this.waiting.some((entry) => !entry.background)
     ) {
       if (
-        this.waiting.length >= 64 ||
+        this.waiting.length >= this.options.maximumQueuedReads ||
         (background &&
-          this.waiting.filter((entry) => entry.background).length >= 32)
-      )
+          this.waiting.filter((entry) => entry.background).length >=
+            this.options.maximumQueuedBackgroundReads)
+      ) {
+        this.rejected = Math.min(Number.MAX_SAFE_INTEGER, this.rejected + 1);
         throw new WalletProviderError('wallet_provider_unavailable', 'unknown');
+      }
       await new Promise<void>((resolve, reject) => {
         const entry = {
           resume: resolve,
@@ -148,10 +220,11 @@ export class RpcCapacity {
           timer: setTimeout(() => {
             const index = this.waiting.indexOf(entry);
             if (index >= 0) this.waiting.splice(index, 1);
+            this.expired = Math.min(Number.MAX_SAFE_INTEGER, this.expired + 1);
             reject(
               new WalletProviderError('wallet_provider_unavailable', 'unknown'),
             );
-          }, 3000),
+          }, this.options.queueWaitMilliseconds),
         };
         this.waiting.push(entry);
       });
@@ -171,7 +244,8 @@ export class RpcCapacity {
     while (this.active < this.maximumConcurrentReads && this.waiting.length) {
       let index = this.waiting.findIndex((entry) => !entry.background);
       if (index < 0) {
-        if (this.backgroundActive >= 2) return;
+        if (this.backgroundActive >= this.options.maximumBackgroundReads)
+          return;
         index = 0;
       }
       const [next] = this.waiting.splice(index, 1);
@@ -183,6 +257,52 @@ export class RpcCapacity {
   }
 }
 const transports = new WeakMap<typeof fetch, Map<string, RpcCapacity>>();
+const configurations = new WeakMap<
+  typeof fetch,
+  Required<RpcSchedulingConfiguration>
+>();
+const defaultScheduling = resolveRpcScheduling();
+export function rpcScheduling(transport: typeof fetch) {
+  return configurations.get(rpcTransportScope(transport)) ?? defaultScheduling;
+}
+/** Resource tuning is shared by readers bound to the same base transport and endpoint. */
+export function configureRpcScheduling(
+  transport: typeof fetch,
+  input: RpcSchedulingConfiguration = {},
+) {
+  transport = rpcTransportScope(transport);
+  const options = resolveRpcScheduling(input);
+  configurations.set(transport, options);
+  for (const capacity of transports.get(transport)?.values() ?? [])
+    capacity.configure(options);
+}
+/** Aggregate pressure only; endpoint URLs and application identifiers are never returned. */
+export function rpcSchedulingStatus(transport: typeof fetch) {
+  const capacities = [
+    ...(transports.get(rpcTransportScope(transport))?.values() ?? []),
+  ];
+  const totals = {
+    active: 0,
+    backgroundActive: 0,
+    waiting: 0,
+    backgroundWaiting: 0,
+    rejected: 0,
+    expired: 0,
+  };
+  for (const capacity of capacities) {
+    const status = capacity.status;
+    for (const key of Object.keys(totals) as (keyof typeof totals)[])
+      totals[key] = Math.min(
+        Number.MAX_SAFE_INTEGER,
+        totals[key] + status[key],
+      );
+  }
+  return {
+    endpoints: capacities.length,
+    ...totals,
+    ...rpcScheduling(transport),
+  };
+}
 export function rpcCapacity(
   transport: typeof fetch,
   endpoint: string,
@@ -195,7 +315,7 @@ export function rpcCapacity(
   }
   let capacity = endpoints.get(endpoint);
   if (!capacity) {
-    capacity = new RpcCapacity();
+    capacity = new RpcCapacity(rpcScheduling(transport));
     endpoints.set(endpoint, capacity);
   }
   return capacity;

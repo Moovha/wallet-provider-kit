@@ -3,7 +3,7 @@ import { fingerprint } from '../onboarding/policy.js';
 import type { StorageConnection } from './connection.js';
 import type { FinancialApproval } from './types.js';
 
-export type OperationMechanism = 'safe-4337-v07';
+export type OperationMechanism = 'safe-4337-v07' | 'uniswapx-v3-permit2';
 function identity(approval: FinancialApproval) {
   return fingerprint([
     'financial-operation-v1',
@@ -18,6 +18,8 @@ function identity(approval: FinancialApproval) {
 export function approvalMechanism(
   approval: FinancialApproval,
 ): OperationMechanism {
+  if (approval.action.payload.primaryType === 'SafeMessage')
+    return 'uniswapx-v3-permit2';
   if (
     !['SafeOp', 'SafeCallIntent'].includes(approval.action.payload.primaryType)
   )
@@ -41,8 +43,11 @@ export function bindExecutionMechanism(
   // Existing v1 admissions predate the lock. Treat every admitted signature as possible exposure,
   // including failures, unknown responses and expired leases, independent of backend namespace.
   for (const row of connection.all(
-    'SELECT DISTINCT p.record FROM approvals p JOIN admissions a ON a.approval_id=p.id WHERE p.account_id=?',
+    `SELECT p.record FROM approvals p
+     WHERE p.account_id=? AND json_extract(p.record,'$.action.operation_id')=?
+       AND EXISTS (SELECT 1 FROM admissions a WHERE a.approval_id=p.id)`,
     approval.account.accountId,
+    approval.action.operation_id,
   )) {
     const admitted: FinancialApproval = JSON.parse(String(row.record));
     if (identity(admitted) === key && approvalMechanism(admitted) !== mechanism)

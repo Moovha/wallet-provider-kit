@@ -36,6 +36,13 @@ export const localPaymasterUrl =
 export const singletonPaymasterSource =
   '1e2305d1102242379b582142f62bd17add12b8c2';
 
+/** A local authority check failed before the paymaster signer could run. */
+export class LocalPaymasterAuthorizationUnavailable extends WalletProviderError {
+  constructor() {
+    super('wallet_provider_unavailable', 'not_dispatched');
+  }
+}
+
 /** Exact constructor payload and runtime pin for a new application-owned upstream paymaster. */
 export function localPaymasterDeployment(
   entryPoint: string,
@@ -275,7 +282,8 @@ export function createLocalPaymasterTransport(
             : {}),
         },
       });
-    } catch {
+    } catch (error) {
+      if (error instanceof LocalPaymasterAuthorizationUnavailable) throw error;
       throw new WalletProviderError('wallet_provider_unavailable', 'unknown');
     }
   }) as typeof fetch;

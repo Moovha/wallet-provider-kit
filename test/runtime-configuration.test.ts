@@ -1,6 +1,11 @@
+import { schemaVersion } from '../src/storage/schema.js';
 import { defaultSafeProvisioning } from '../src/provisioning/defaults.js';
 import { ApplicationCredentialCipher } from '../src/runtime-configuration/credentials.js';
-import { currentRuntimePolicy } from '../src/runtime-configuration/authority.js';
+import {
+  currentRuntimePolicy,
+  validateRuntimeSnapshot,
+} from '../src/runtime-configuration/authority.js';
+import { canonicalHash } from '../src/domain/canonical.js';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -18,6 +23,7 @@ import type {
 } from '../src/domain/principal.js';
 import {
   RuntimeConfigurationService,
+  normalizeRuntimePolicy,
   runtimeApplicationId,
   type RuntimePolicy,
 } from '../src/runtime-configuration/service.js';
@@ -67,6 +73,30 @@ const context = (principal = application()): AuthorityContext => ({
   principal,
   idempotencyKey: randomUUID(),
 });
+it('checks the current contents of a previously validated runtime policy', () => {
+  const normalized = normalizeRuntimePolicy({
+    expected_revision: '0',
+    policy: document(),
+  }).policy;
+  const snapshot = {
+    application_id: runtimeApplicationId(issuer, 'first'),
+    revision: '1',
+    policy_hash: canonicalHash(normalized),
+    policy: normalized,
+  };
+  expect(() => validateRuntimeSnapshot(snapshot)).not.toThrow();
+  expect(() =>
+    validateRuntimeSnapshot(structuredClone(snapshot)),
+  ).not.toThrow();
+
+  const changed = structuredClone(snapshot);
+  changed.policy.maximum_calls = 0;
+  expect(() => validateRuntimeSnapshot(changed)).toThrow();
+  changed.policy_hash = canonicalHash(changed.policy);
+  expect(() => validateRuntimeSnapshot(changed)).toThrow();
+  expect(() => validateRuntimeSnapshot(snapshot)).not.toThrow();
+});
+
 function document(): RuntimePolicy {
   return {
     version: '1',
@@ -388,7 +418,7 @@ describe('runtime application contracts and provider policies', () => {
             ?.count,
         ).toBe(0);
       expect(database.prepare('PRAGMA user_version').get()?.user_version).toBe(
-        2,
+        schemaVersion,
       );
     } finally {
       database.close();

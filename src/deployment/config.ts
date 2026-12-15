@@ -1,6 +1,8 @@
+import { validateUniswapXOrderPolicy } from '../orders/uniswapx-v3.js';
 import { validateFundingAllocation } from '../sponsorship/infrastructure-funding.js';
 import { networkConfigurations } from './network-configuration.js';
 import type { ProviderNetwork } from '../networks.js';
+import { resolveRpcScheduling } from '../execution/rpc-scheduling.js';
 import {
   bundledOAuth,
   type BundledAuthorizationConfiguration,
@@ -27,7 +29,33 @@ import {
 export interface SecretReference {
   env: string;
 }
+export interface ExecutionSchedulingConfiguration {
+  rpc?: import('../execution/rpc-scheduling.js').RpcSchedulingConfiguration;
+  /** Number of private bundler executors to prepare during wallet service setup. Defaults to 2. */
+  bundlerExecutors?: 1 | 2;
+  /** Active preparation jobs per network; defaults to 10. Does not limit the durable wallet queue. */
+  maximumConcurrentPreparations?: number;
+  /** Bound on waiting HTTP provisioning jobs; defaults to 100. Wallet jobs stay in durable storage. */
+  maximumQueuedPreparations?: number;
+  maximumConcurrentAccounts?: number;
+  driverCohortSize?: number;
+  /** Optional active and coordinator interval. Omitted defaults are 0.1 seconds for active observation and 1 second for coordination and history; errors retain separate backoff. */
+  pollIntervalSeconds?: number;
+}
 export interface ProviderConfiguration {
+  executionScheduling?: ExecutionSchedulingConfiguration;
+  walletServiceRefillLimits?: {
+    network: ProviderNetwork;
+    applicationId: string;
+    maximumCostWei: string;
+    executorBalanceWei?: string;
+  }[];
+  uniswapXOrders?: {
+    enabled: boolean;
+    policy: import('../orders/uniswapx-v3.js').UniswapXOrderPolicy;
+    apiKey: SecretReference;
+    pricePolicyAdapter?: { path: string; sha256: string };
+  };
   management?: {
     claim: SecretReference;
     localOrigin?: string;
@@ -40,6 +68,7 @@ export interface ProviderConfiguration {
     safeWallet?: ProviderConfiguration['safeWallet'];
     safeProvisioning?: ProviderConfiguration['safeProvisioning'];
     approvedCalls?: ProviderConfiguration['approvedCalls'];
+    uniswapXOrders?: ProviderConfiguration['uniswapXOrders'];
     activation?: ProviderConfiguration['activation'];
   }[];
   safeProvisioning?: import('../provisioning/safe.js').SafeProvisioningConfiguration;
@@ -87,6 +116,7 @@ export interface ProviderConfiguration {
   };
   approvedCalls?: import('../execution/approved-calls.js').ApprovedCallsConfiguration;
   http?: {
+    /** Optional per-source HTTP quota. Omit to disable the global quota. */
     requestsPerMinute?: number;
     host?: '127.0.0.1' | '0.0.0.0' | '::1' | '::';
     port?: number;
@@ -139,8 +169,42 @@ export function validateProviderConfiguration(
       }),
     );
   const config = structuredClone(input) as unknown as ProviderConfiguration;
+  const refillLimits = config.walletServiceRefillLimits ?? [];
+  if (
+    new Set(
+      refillLimits.map(
+        ({ network, applicationId }) => network + ':' + applicationId,
+      ),
+    ).size !== refillLimits.length ||
+    refillLimits.some(
+      ({ maximumCostWei, executorBalanceWei }) =>
+        BigInt(maximumCostWei) >= 2n ** 256n ||
+        (executorBalanceWei !== undefined &&
+          BigInt(executorBalanceWei) > BigInt(maximumCostWei)),
+    )
+  )
+    throw new ConfigurationError([
+      '/walletServiceRefillLimits: each application and network pair needs a unique, bounded wei limit',
+    ]);
+  try {
+    resolveRpcScheduling(config.executionScheduling?.rpc);
+  } catch {
+    throw new ConfigurationError([
+      '/executionScheduling/rpc: invalid read or queue bounds',
+    ]);
+  }
   try {
     assertSafeWalletConfiguration(config);
+    for (const candidate of networkConfigurations(config))
+      if (candidate.uniswapXOrders) {
+        if (
+          candidate.network !== 'base' ||
+          !candidate.safeWallet ||
+          !candidate.runtimeConfiguration?.credentialKey
+        )
+          throw new Error();
+        validateUniswapXOrderPolicy(candidate.uniswapXOrders.policy);
+      }
     for (const wallet of [
       config.safeWallet,
       ...(config.additionalNetworks ?? []).map((n) => n.safeWallet),

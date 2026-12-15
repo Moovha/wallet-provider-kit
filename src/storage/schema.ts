@@ -1,93 +1,79 @@
-/** Versioned, toolkit-owned schema. Never applied to another application's database. */
-export const schemaVersion = 2;
+import {
+  fundingLedgerSchema,
+  fundingCoverageTriggers,
+} from './funding-ledger-schema.js';
+import {
+  lookupSchema as lookupSchemaV4,
+  executionLookupTriggers as executionLookupTriggersV4,
+} from './lookup-schema-v4.js';
+import {
+  lookupSchema as lookupSchemaV5,
+  executionLookupTriggers as executionLookupTriggersV5,
+} from './lookup-schema-v5.js';
+import { schemaV2 } from './schema-v2.js';
+import { lookupSchema, executionLookupTriggers } from './lookup-schema.js';
+import { lookupSchema as lookupSchemaV3 } from './lookup-schema-v3.js';
+/** Versioned, toolkit-owned schema. Existing databases require an explicit offline upgrade. */
+export const schemaVersion = 10;
 export const applicationId = 0x57504b54;
-export const schema = `
-CREATE TABLE onboarding_records (
-  collection TEXT NOT NULL,
-  id TEXT NOT NULL,
-  record TEXT NOT NULL CHECK(json_valid(record)),
-  PRIMARY KEY(collection, id)
-) STRICT;
-CREATE TABLE onboarding_audit (
-  sequence INTEGER PRIMARY KEY,
-  record TEXT NOT NULL CHECK(json_valid(record))
-) STRICT;
-CREATE TABLE budgets (
-  id TEXT PRIMARY KEY NOT NULL,
-  maximum TEXT NOT NULL,
-  reserved TEXT NOT NULL DEFAULT '0'
-) STRICT;
-CREATE TABLE approvals (
-  id TEXT PRIMARY KEY NOT NULL,
-  account_id TEXT NOT NULL,
-  kind TEXT NOT NULL CHECK(kind='sign_typed_data'),
-  fingerprint TEXT NOT NULL,
-  record TEXT NOT NULL CHECK(json_valid(record)),
-  revoked INTEGER NOT NULL DEFAULT 0 CHECK(revoked IN (0,1))
-) STRICT;
-CREATE INDEX approvals_account ON approvals(account_id);
-CREATE TABLE admissions (
-  namespace TEXT NOT NULL,
-  provider TEXT NOT NULL,
-  attempt_id TEXT NOT NULL,
-  resource_key TEXT NOT NULL,
-  request_hash TEXT NOT NULL,
-  request TEXT NOT NULL CHECK(json_valid(request)),
-  approval_id TEXT REFERENCES approvals(id),
-  context TEXT CHECK(context IS NULL OR json_valid(context)),
-  budget_id TEXT NOT NULL REFERENCES budgets(id),
-  units TEXT NOT NULL,
-  PRIMARY KEY(namespace, provider, attempt_id),
-  UNIQUE(namespace, provider, resource_key)
-) STRICT;
-CREATE TABLE idempotency (
-  namespace TEXT NOT NULL,
-  provider TEXT NOT NULL,
-  caller_key TEXT NOT NULL,
-  idempotency_key TEXT NOT NULL,
-  approval_id TEXT NOT NULL REFERENCES approvals(id),
-  attempt_id TEXT NOT NULL,
-  PRIMARY KEY(namespace, provider, caller_key, idempotency_key),
-  FOREIGN KEY(namespace, provider, attempt_id) REFERENCES admissions(namespace, provider, attempt_id)
-) STRICT;
-CREATE TABLE attempts (
-  namespace TEXT NOT NULL,
-  provider TEXT NOT NULL,
-  attempt_id TEXT NOT NULL,
-  state TEXT NOT NULL CHECK(state IN ('dispatch','succeeded','failed','unknown')),
-  lease_token TEXT NOT NULL,
-  lease_expires_at INTEGER NOT NULL,
-  result TEXT CHECK(result IS NULL OR json_valid(result)),
-  failure TEXT CHECK(failure IS NULL OR json_valid(failure)),
-  PRIMARY KEY(namespace, provider, attempt_id),
-  FOREIGN KEY(namespace, provider, attempt_id) REFERENCES admissions(namespace, provider, attempt_id),
-  CHECK((state = 'succeeded' AND result IS NOT NULL AND failure IS NULL) OR (state != 'succeeded' AND result IS NULL))
-) STRICT;
-CREATE INDEX attempts_state ON attempts(state, lease_expires_at);
-CREATE TABLE financial_audit (
-  sequence INTEGER PRIMARY KEY,
-  at INTEGER NOT NULL,
-  event TEXT NOT NULL,
-  reference TEXT NOT NULL
-) STRICT;
-CREATE TABLE enrollments (
-  id TEXT PRIMARY KEY NOT NULL,
-  account_id TEXT NOT NULL UNIQUE,
-  nonce TEXT NOT NULL UNIQUE,
-  record TEXT NOT NULL CHECK(json_valid(record)),
-  revoked INTEGER NOT NULL DEFAULT 0 CHECK(revoked IN (0,1))
-) STRICT;
-CREATE TABLE enrollment_keys (
-  caller_key TEXT NOT NULL,
-  purpose TEXT NOT NULL CHECK(purpose IN ('begin','submit')),
-  idempotency_key TEXT NOT NULL,
-  enrollment_id TEXT NOT NULL REFERENCES enrollments(id),
-  fingerprint TEXT NOT NULL,
-  PRIMARY KEY(caller_key, purpose, idempotency_key)
-) STRICT;
-CREATE TABLE enrollment_owners (
-  identity_key TEXT PRIMARY KEY NOT NULL,
-  account_id TEXT NOT NULL UNIQUE REFERENCES enrollments(account_id),
-  owner_subject TEXT NOT NULL
-) STRICT;
-`;
+const baseStatements = [
+  ...schemaV2
+    .split(';')
+    .map((s) => s.trim())
+    .filter(Boolean),
+];
+export const schemaV3Statements = [...baseStatements, ...lookupSchemaV3];
+export const schemaV4Statements = [
+  ...baseStatements,
+  ...lookupSchemaV4,
+  ...executionLookupTriggersV4,
+];
+export const schemaV5Statements = [
+  ...baseStatements,
+  ...fundingLedgerSchema,
+  ...lookupSchemaV5,
+  ...executionLookupTriggersV5,
+  ...fundingCoverageTriggers,
+];
+export const schemaV6Statements = [
+  ...baseStatements,
+  'CREATE INDEX admissions_approval ON admissions(approval_id)',
+  ...fundingLedgerSchema,
+  ...lookupSchema,
+  ...executionLookupTriggers,
+  ...fundingCoverageTriggers,
+];
+export const approvalsOperationIndex =
+  "CREATE INDEX approvals_operation ON approvals(account_id,json_extract(record,'$.action.operation_id'))";
+// Versions 7 and 8 have the same tables but differ in the sponsorship record format.
+export const schemaV8Statements = [
+  ...schemaV6Statements,
+  approvalsOperationIndex,
+];
+export const sponsorshipPolicySnapshots = `CREATE TABLE sponsorship_policy_snapshots (
+  fingerprint TEXT PRIMARY KEY NOT NULL,
+  record TEXT NOT NULL CHECK(json_valid(record) AND json_type(record)='object')
+) STRICT, WITHOUT ROWID`;
+export const schemaV9Statements = [
+  ...schemaV8Statements,
+  sponsorshipPolicySnapshots,
+];
+export const settledEvidenceSchema = [
+  `CREATE TABLE settled_operation_evidence (
+    collection TEXT NOT NULL,
+    id TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    record BLOB NOT NULL,
+    PRIMARY KEY(collection,id),
+    FOREIGN KEY(collection,id) REFERENCES onboarding_records(collection,id) ON DELETE CASCADE
+  ) STRICT`,
+  `CREATE TRIGGER settled_evidence_replaced AFTER UPDATE OF record ON onboarding_records
+    WHEN json_type(OLD.record,'$.settledEvidenceHash')='text'
+      AND json_type(NEW.record,'$.settledEvidenceHash') IS NULL
+    BEGIN DELETE FROM settled_operation_evidence WHERE collection=OLD.collection AND id=OLD.id; END`,
+];
+export const schemaStatements = [
+  ...schemaV9Statements,
+  ...settledEvidenceSchema,
+];
+export const schema = schemaStatements.join(';\n') + ';';

@@ -24,6 +24,35 @@ export function userOperationGasCeilings(
     preVerificationGas: limit,
   };
 }
+/** Size the unsigned probe so its prefund remains within the accepted fee budget. */
+export function boundEstimateCallGas(
+  operation: UserOperationV07,
+  maximumCostWei: bigint,
+  l1FeeReserveWei: bigint,
+): UserOperationV07 {
+  const price = BigInt(operation.maxFeePerGas);
+  const otherGas =
+    BigInt(operation.verificationGasLimit) +
+    BigInt(operation.preVerificationGas) +
+    BigInt(operation.paymasterVerificationGasLimit ?? '0x0') +
+    BigInt(operation.paymasterPostOpGasLimit ?? '0x0');
+  if (price <= 0n || maximumCostWei <= l1FeeReserveWei)
+    throw new WalletProviderError('wallet_authorization_denied');
+  const feeGas = (maximumCostWei - l1FeeReserveWei) / price;
+  const protocolGas = maximumSponsorGasLimit();
+  const available = (feeGas < protocolGas ? feeGas : protocolGas) - otherGas;
+  if (available <= 0n)
+    throw new WalletProviderError(
+      'wallet_provider_unavailable',
+      'not_dispatched',
+    );
+  const declared = BigInt(operation.callGasLimit);
+  return {
+    ...operation,
+    callGasLimit: toQuantity(available < declared ? available : declared),
+  };
+}
+
 /** Buffer estimates within per-field ceilings and the accepted total, including paymaster gas. */
 export function applyEstimatedUserOperationGas(
   operation: UserOperationV07,
@@ -71,6 +100,12 @@ export function applyEstimatedUserOperationGas(
   return gas;
 }
 
+export class PaymasterEstimateFundingError extends WalletProviderError {
+  constructor() {
+    super('wallet_provider_unavailable', 'not_dispatched');
+  }
+}
+
 /** Only an authenticated, correlated pre-dispatch execution-revert response is terminal. */
 export function readUserOperationGasEstimate(
   ok: boolean,
@@ -85,10 +120,15 @@ export function readUserOperationGasEstimate(
     body.jsonrpc === '2.0' &&
     body.id === id &&
     !Object.hasOwn(body, 'result') &&
-    object(body.error) &&
-    body.error.code === -32521
-  )
-    throw new WalletProviderError('wallet_provider_rejected', 'not_dispatched');
+    object(body.error)
+  ) {
+    if (body.error.code === -32521)
+      throw new WalletProviderError(
+        'wallet_provider_rejected',
+        'not_dispatched',
+      );
+    if (body.error.code === -32508) throw new PaymasterEstimateFundingError();
+  }
   if (
     !ok ||
     !object(body) ||

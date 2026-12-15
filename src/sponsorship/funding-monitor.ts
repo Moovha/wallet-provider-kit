@@ -18,13 +18,14 @@ export class FundingMonitor {
   private readonly receipts = new Set<string>();
   private readonly running = new Map<
     string,
-    { force: boolean; promise: Promise<void> }
+    { force: boolean; minimumDeposit?: bigint; promise: Promise<void> }
   >();
   constructor(
     private readonly applications: () => Promise<string[]>,
     private readonly reconcile: (
       applicationId: string,
       force: boolean,
+      minimumDeposit?: bigint,
     ) => Promise<void>,
   ) {}
   observed(applicationId: string, estimate: BalanceEstimate) {
@@ -41,23 +42,24 @@ export class FundingMonitor {
       this.low(b.executor, b.executorTarget)
     );
   }
-  /** An existing fixed-block admission read can request an urgent refill without polling idle wallets. */
+  /** Only an uncovered paymaster obligation requires admission to wait for a refill. */
   async beforeAdmission(
     applicationId: string,
     deposit: bigint,
-    maximumCost: bigint,
+    requiredDeposit: bigint,
     depositTarget: bigint,
   ) {
     const b = this.balances.get(applicationId);
     if (b) b.deposit = deposit;
-    if (
-      deposit < maximumCost ||
-      this.low(deposit, depositTarget) ||
-      (b && this.low(b.executor, b.executorTarget))
-    ) {
-      await this.check(applicationId, true);
+    if (deposit < requiredDeposit) {
+      await this.check(applicationId, true, requiredDeposit);
       return true;
     }
+    if (
+      this.low(deposit, depositTarget) ||
+      (b && this.low(b.executor, b.executorTarget))
+    )
+      this.request(applicationId);
     return false;
   }
   /** Receipt costs are conservative refill hints, never balances used to authorize an operation. */
@@ -100,22 +102,36 @@ export class FundingMonitor {
     timer.unref();
     this.timers.set(applicationId, timer);
   }
-  /** Concurrent callers share work. An urgent admission upgrades one background pass at most once. */
-  check(applicationId: string, force = false): Promise<void> {
+  /** Concurrent callers share work. Urgent admissions retain the highest requested target across concurrent checks. */
+  check(
+    applicationId: string,
+    force = false,
+    minimumDeposit?: bigint,
+  ): Promise<void> {
     const previous = this.running.get(applicationId);
     if (previous) {
       previous.force ||= force;
+      if (
+        minimumDeposit !== undefined &&
+        minimumDeposit > (previous.minimumDeposit ?? 0n)
+      )
+        previous.minimumDeposit = minimumDeposit;
       return previous.promise;
     }
     clearTimeout(this.timers.get(applicationId));
     this.timers.delete(applicationId);
-    const entry = { force, promise: Promise.resolve() };
+    const entry = { force, minimumDeposit, promise: Promise.resolve() };
     entry.promise = Promise.resolve()
       .then(async () => {
-        const initialForce = entry.force;
-        await this.reconcile(applicationId, initialForce);
-        if (!initialForce && entry.force)
-          await this.reconcile(applicationId, true);
+        for (;;) {
+          const initialForce = entry.force;
+          const target = entry.minimumDeposit;
+          if (target === undefined)
+            await this.reconcile(applicationId, initialForce);
+          else await this.reconcile(applicationId, initialForce, target);
+          if (initialForce === entry.force && target === entry.minimumDeposit)
+            break;
+        }
       })
       .finally(() => {
         this.lastCheck.set(applicationId, Date.now());

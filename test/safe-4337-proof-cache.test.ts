@@ -1,6 +1,7 @@
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { Interface, Wallet } from 'ethers';
 import { fixture } from './helpers/safe-4337.js';
+import { RpcReader } from '../src/execution/chain.js';
 import { UserOperationReceiptObserver } from '../src/sponsorship/receipts.js';
 import { Safe4337Verifier } from '../src/sponsorship/verifier.js';
 
@@ -81,6 +82,58 @@ it('requires explicit single-source acceptance rather than accepting an incomple
         f.request,
       ),
   ).not.toThrow();
+});
+
+it('verifies a newly deployed Safe past a head cached by concurrent execution', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'performance'] });
+  try {
+    const f = await fixture((config) => {
+      config.acceptance.aggregateReads = true;
+      config.acceptance.rpcVerification = 'single';
+      config.acceptance.rpcUrls = [config.acceptance.rpcUrls[0]];
+    });
+    let deployed = false;
+    const inspected: string[] = [];
+    f.state.mutate = (method, result, params) => {
+      if (
+        method === 'eth_getBlockByNumber' &&
+        params[0] === 'latest' &&
+        !deployed
+      )
+        return { number: '0x63', hash: '0x' + 'a'.repeat(64) };
+      if (method === 'eth_call' && params.length === 3) {
+        inspected.push(String(params[1]));
+        if (params[1] === '0x63') return '0x';
+      }
+      return result;
+    };
+    const reader = new RpcReader(f.config.acceptance.rpcUrls[0], f.request);
+    await expect(
+      reader.feed('eth_getBlockByNumber', ['latest', false]),
+    ).resolves.toMatchObject({
+      number: '0x63',
+    });
+    deployed = true;
+    const verifier = new Safe4337Verifier(
+      f.config.acceptance,
+      f.request,
+      'fresh',
+    );
+    await expect(
+      verifier.verify(
+        {
+          account: f.config.basePolicy.accounts[0],
+          multiSend: f.config.basePolicy.multiSend,
+          calls: [],
+          contracts: [],
+        },
+        f.wallet.address,
+      ),
+    ).resolves.toBe('0');
+    expect(inspected).toEqual(['0x64']);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it('preserves existing signing and execution identities when equivalent aggregate reads are enabled', async () => {

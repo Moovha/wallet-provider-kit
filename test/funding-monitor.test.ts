@@ -80,7 +80,26 @@ it('refreshes insufficient admission funding immediately and leaves healthy admi
   expect(await monitor.beforeAdmission('a', 80n, 10n, 100n)).toBe(false);
   expect(work).not.toHaveBeenCalled();
   expect(await monitor.beforeAdmission('a', 80n, 90n, 100n)).toBe(true);
-  expect(work).toHaveBeenCalledExactlyOnceWith('a', true);
+  expect(work).toHaveBeenCalledExactlyOnceWith('a', true, 90n);
+});
+it('lets covered admissions continue while a low balance requests a background refill', async () => {
+  const work = vi.fn().mockRejectedValue(new Error('Refill account empty'));
+  monitor = new FundingMonitor(async () => [], work);
+  monitor.start();
+  monitor.observed('a', { ...full, executor: 0n });
+  expect(await monitor.beforeAdmission('a', 80n, 10n, 100n)).toBe(false);
+  expect(work).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(250);
+  expect(work).toHaveBeenCalledExactlyOnceWith('a', false);
+
+  monitor.observed('b', full);
+  expect(await monitor.beforeAdmission('b', 40n, 10n, 100n)).toBe(false);
+  await vi.advanceTimersByTimeAsync(250);
+  expect(work.mock.calls[1]).toEqual(['b', false]);
+  await expect(monitor.beforeAdmission('b', 40n, 41n, 100n)).rejects.toThrow(
+    'Refill account empty',
+  );
+  expect(work.mock.calls[2]).toEqual(['b', true, 41n]);
 });
 it('propagates failed urgent checks and contains background failures', async () => {
   const work = vi.fn().mockRejectedValue(new Error('unavailable'));
@@ -115,4 +134,26 @@ it('bounds activity-triggered retries and does not keep stopped timers alive', a
   await monitor.close();
   await vi.advanceTimersByTimeAsync(60000);
   expect(work).toHaveBeenCalledTimes(1);
+});
+
+it('upgrades a refill in progress to cover a larger concurrent admission requirement', async () => {
+  let release!: () => void;
+  const waiting = new Promise<void>((r) => {
+    release = r;
+  });
+  const work = vi
+    .fn()
+    .mockImplementationOnce(() => waiting)
+    .mockResolvedValue(undefined);
+  monitor = new FundingMonitor(async () => [], work);
+  const first = monitor.check('a', true, 80n);
+  await Promise.resolve();
+  const second = monitor.check('a', true, 120n);
+  expect(second).toBe(first);
+  release();
+  await second;
+  expect(work.mock.calls).toEqual([
+    ['a', true, 80n],
+    ['a', true, 120n],
+  ]);
 });

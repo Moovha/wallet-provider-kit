@@ -1,7 +1,11 @@
-import { readUserOperationGasEstimate } from '../src/sponsorship/estimated-gas.js';
+import {
+  PaymasterEstimateFundingError,
+  readUserOperationGasEstimate,
+} from '../src/sponsorship/estimated-gas.js';
 import { it, expect } from 'vitest';
 import {
   applyEstimatedUserOperationGas,
+  boundEstimateCallGas,
   userOperationGasCeilings,
 } from '../src/sponsorship/estimated-gas.js';
 import type { UserOperationV07 } from '../src/sponsorship/user-operation.js';
@@ -89,6 +93,21 @@ it('classifies only a correlated execution revert as terminal before dispatch', 
       'read',
     ),
   ).toThrow('wallet_provider_unavailable');
+});
+
+it('recognizes a paymaster funding hint only on a correlated estimate response', () => {
+  const reply = { jsonrpc: '2.0', id: 'read', error: { code: -32508 } };
+  expect(() => readUserOperationGasEstimate(true, reply, 'read')).toThrow(
+    PaymasterEstimateFundingError,
+  );
+  for (const [ok, body] of [
+    [false, reply],
+    [true, { ...reply, id: 'other' }],
+    [true, { ...reply, result: {} }],
+  ] as const)
+    expect(() => readUserOperationGasEstimate(ok, body, 'read')).not.toThrow(
+      PaymasterEstimateFundingError,
+    );
 });
 
 it('accepts rollup pre-verification overhead within the unchanged monetary fee and total gas bounds', () => {
@@ -250,3 +269,24 @@ it.each(['0', '-1', '01', '1.5', 'invalid', '5000001', '9'.repeat(78)])(
     );
   },
 );
+
+it('limits probe prefund for a sponsored operation without changing the quoted price', () => {
+  const liveShape = {
+    ...operation,
+    callGasLimit: '0x4c4b40',
+    maxFeePerGas: '0x1dcd6500',
+    paymasterVerificationGasLimit: '0x186a0',
+    paymasterPostOpGasLimit: '0xc350',
+  };
+  const probe = boundEstimateCallGas(liveShape, 1000000000000000n, 0n);
+  expect(BigInt(probe.callGasLimit)).toBe(1250000n);
+  expect(probe.maxFeePerGas).toBe(liveShape.maxFeePerGas);
+  expect(
+    BigInt(
+      boundEstimateCallGas(liveShape, 10000000000000000n, 0n).callGasLimit,
+    ),
+  ).toBe(4250000n);
+  expect(() => boundEstimateCallGas(liveShape, 375000000000000n, 0n)).toThrow(
+    'wallet_provider_unavailable',
+  );
+});

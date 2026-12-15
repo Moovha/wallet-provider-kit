@@ -1,4 +1,5 @@
-import { assertFundingCapacity } from './funding.js';
+import { releaseUnsignedSponsorship } from './unsigned-sponsorship.js';
+import { assertFundingCapacity, requiredFundingCapacity } from './funding.js';
 import { reserveAdditionalBudgets } from './budget-reservations.js';
 import { randomUUID } from 'node:crypto';
 import { WalletProviderError } from '../domain/signing.js';
@@ -9,24 +10,52 @@ import { bindExecutionMechanism } from './execution-binding.js';
 import { StorageConnection, unavailable } from './connection.js';
 import { loadApproval } from './financial.js';
 import { units } from './journal.js';
+import { restoreSettledEvidence } from './settled-evidence.js';
+import {
+  decodeSponsorshipRecord,
+  encodeSponsorshipRecord,
+} from './sponsorship-record.js';
 
 export function sqliteSponsorshipStore(connection: StorageConnection) {
+  const collection = connection.recordCollection('sponsorships');
   const load = (id: string): SponsorshipAdmission | null => {
     if (!uuid.test(id)) throw new WalletProviderError('wallet_provider_input');
     const row = connection.get(
       'SELECT record FROM onboarding_records WHERE collection=? AND id=?',
-      connection.recordCollection('sponsorships'),
+      collection,
       id,
     );
-    return row ? JSON.parse(String(row.record)) : null;
+    return row
+      ? decodeSponsorshipRecord(
+          connection,
+          restoreSettledEvidence(
+            connection,
+            collection,
+            id,
+            String(row.record),
+          ),
+        )
+      : null;
   };
   const save = (record: SponsorshipAdmission) =>
     connection.run(
       'INSERT INTO onboarding_records(collection,id,record) VALUES(?,?,?) ON CONFLICT(collection,id) DO UPDATE SET record=excluded.record',
-      connection.recordCollection('sponsorships'),
+      collection,
       record.id,
-      JSON.stringify(record),
+      encodeSponsorshipRecord(connection, record),
     );
+  function claimedPhase(id: string, stage: 'stub' | 'final', token: string) {
+    const record = load(id) ?? unavailable(),
+      phase = record.phases[stage];
+    if (
+      !phase ||
+      phase.state !== 'dispatch' ||
+      phase.token !== token ||
+      phase.expiresAt <= Date.now()
+    )
+      unavailable();
+    return { record, phase };
+  }
   function reserveBudget(id: string, amount: string) {
     const budget = connection.get(
       'SELECT maximum,reserved FROM budgets WHERE id=?',
@@ -44,9 +73,36 @@ export function sqliteSponsorshipStore(connection: StorageConnection) {
   }
   return {
     load,
+    releaseUnsigned(id: string) {
+      connection.requireTransaction();
+      const record = load(id);
+      return record ? releaseUnsignedSponsorship(connection, record) : false;
+    },
+    requiredFunding(
+      id: string,
+      budgetId: string,
+      funding: import('../sponsorship/funding.js').FundingReservation,
+      additionalCost: string,
+    ) {
+      const previous = load(id);
+      if (
+        previous &&
+        (previous.gasBudgetId !== budgetId ||
+          previous.maximumCostWei !== additionalCost)
+      )
+        unavailable();
+      return requiredFundingCapacity(
+        connection,
+        budgetId,
+        funding,
+        additionalCost,
+        id,
+      );
+    },
     assertFunding(
       id: string,
       snapshot: import('../sponsorship/funding.js').FundingSnapshot,
+      currentCountPolicy?: { maximumPendingOperations?: number },
     ) {
       connection.requireTransaction();
       const record = load(id) ?? unavailable();
@@ -54,9 +110,15 @@ export function sqliteSponsorshipStore(connection: StorageConnection) {
         throw new WalletProviderError('wallet_authorization_denied');
       assertFundingCapacity(connection, record.gasBudgetId, {
         ...record.funding,
-        balanceWei: snapshot.balanceWei,
-        blockNumber: snapshot.blockNumber,
-        checkedAt: snapshot.checkedAt,
+        ...snapshot,
+        blockHash: snapshot.blockHash,
+        fundingEpoch: snapshot.fundingEpoch,
+        ...(currentCountPolicy
+          ? {
+              maximumPendingOperations:
+                currentCountPolicy.maximumPendingOperations,
+            }
+          : {}),
       });
     },
     /** Invoke synchronously inside SupportedActions.withAuthorizedCalls on this database. */
@@ -129,12 +191,13 @@ export function sqliteSponsorshipStore(connection: StorageConnection) {
           throw new WalletProviderError('wallet_attempt_conflict');
         if (previous.state === 'succeeded' && previous.result)
           return { state: 'succeeded' as const, result: previous.result };
-        throw new WalletProviderError(
-          previous.state === 'dispatch' && previous.expiresAt > Date.now()
-            ? 'wallet_attempt_pending'
-            : 'wallet_attempt_unavailable',
-          'unknown',
-        );
+        if (previous.state !== 'not_dispatched')
+          throw new WalletProviderError(
+            previous.state === 'dispatch' && previous.expiresAt > Date.now()
+              ? 'wallet_attempt_pending'
+              : 'wallet_attempt_unavailable',
+            'unknown',
+          );
       }
       const phase = {
         requestHash,
@@ -154,16 +217,18 @@ export function sqliteSponsorshipStore(connection: StorageConnection) {
       requestHash: string,
     ) {
       connection.requireTransaction();
-      const phase = load(id)?.phases[stage];
-      if (
-        !phase ||
-        phase.state !== 'dispatch' ||
-        phase.token !== token ||
-        phase.requestHash !== requestHash ||
-        phase.expiresAt <= Date.now()
-      )
-        unavailable();
+      const { phase } = claimedPhase(id, stage, token);
+      if (phase.requestHash !== requestHash) unavailable();
       return true;
+    },
+    /** Release an active claim when the request was never sent or the local signer did not run. */
+    releaseUndispatched(id: string, stage: 'stub' | 'final', token: string) {
+      connection.transaction(() => {
+        const { record, phase } = claimedPhase(id, stage, token);
+        phase.state = 'not_dispatched';
+        save(record);
+        connection.audit('paymaster_not_dispatched', id);
+      });
     },
     complete(
       id: string,
@@ -172,15 +237,7 @@ export function sqliteSponsorshipStore(connection: StorageConnection) {
       result: PaymasterStubV07 | null,
     ) {
       connection.transaction(() => {
-        const record = load(id) ?? unavailable(),
-          phase = record.phases[stage];
-        if (
-          !phase ||
-          phase.state !== 'dispatch' ||
-          phase.token !== token ||
-          phase.expiresAt <= Date.now()
-        )
-          unavailable();
+        const { record, phase } = claimedPhase(id, stage, token);
         phase.state = result ? 'succeeded' : 'unknown';
         if (result) phase.result = structuredClone(result);
         save(record);

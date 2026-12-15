@@ -5,10 +5,11 @@ import {
   keccak256,
   toBeHex,
   ZeroAddress,
+  TypedDataEncoder,
 } from 'ethers';
 import { WalletProviderError } from '../domain/signing.js';
 
-/** Deployed-account, EntryPoint v0.7 wire profile. No factories or EIP-7702 delegation. */
+/** Packed deployed-account wire fields shared by EntryPoint 0.7 and 0.9. No factories or EIP-7702 delegation. */
 export interface UserOperationV07 {
   sender: string;
   nonce: string;
@@ -24,7 +25,7 @@ export interface UserOperationV07 {
   paymasterData?: string;
 }
 export interface UserOperationDomainV07 {
-  entryPointVersion: '0.7';
+  entryPointVersion: '0.7' | '0.9';
   entryPoint: string;
   chainId: '0x14a34' | '0x2105' | '0x1' | '0xaa36a7';
 }
@@ -125,13 +126,13 @@ export function normalizeUserOperationDomainV07(
     !input ||
     Object.keys(input).sort().join(',') !==
       'chainId,entryPoint,entryPointVersion' ||
-    input.entryPointVersion !== '0.7' ||
+    !['0.7', '0.9'].includes(input.entryPointVersion) ||
     !['0x14a34', '0x2105', '0x1', '0xaa36a7'].includes(input.chainId)
   )
     invalidUserOperation();
   return { ...input, entryPoint: operationAddress(input.entryPoint) };
 }
-/** EntryPoint v0.7 hashing; signatures are not accepted by this unsigned preparation profile. */
+/** Versioned EntryPoint hashing for the packed wire profile; excludes account signatures. */
 export function userOperationHashV07(
   input: UserOperationV07,
   domain: UserOperationDomainV07,
@@ -151,6 +152,43 @@ export function userOperationHashV07(
         operation.paymasterData!,
       ])
     : '0x';
+  if (selected.entryPointVersion === '0.9') {
+    if (operation.paymasterData?.endsWith('22e325a297439656'))
+      invalidUserOperation();
+    return TypedDataEncoder.hash(
+      {
+        name: 'ERC4337',
+        version: '1',
+        chainId: BigInt(selected.chainId),
+        verifyingContract: selected.entryPoint,
+      },
+      {
+        PackedUserOperation: [
+          { name: 'sender', type: 'address' },
+          { name: 'nonce', type: 'uint256' },
+          { name: 'initCode', type: 'bytes' },
+          { name: 'callData', type: 'bytes' },
+          { name: 'accountGasLimits', type: 'bytes32' },
+          { name: 'preVerificationGas', type: 'uint256' },
+          { name: 'gasFees', type: 'bytes32' },
+          { name: 'paymasterAndData', type: 'bytes' },
+        ],
+      },
+      {
+        sender: operation.sender,
+        nonce: operation.nonce,
+        initCode: '0x',
+        callData: operation.callData,
+        accountGasLimits: pair(
+          operation.verificationGasLimit,
+          operation.callGasLimit,
+        ),
+        preVerificationGas: operation.preVerificationGas,
+        gasFees: pair(operation.maxPriorityFeePerGas, operation.maxFeePerGas),
+        paymasterAndData: paymaster,
+      },
+    );
+  }
   const inner = keccak256(
     coder.encode(
       [
@@ -203,4 +241,13 @@ export function maximumUserOperationCostV07(
   const cost = gas * BigInt(operation.maxFeePerGas) + BigInt(l1FeeReserveWei);
   if (cost >= 2n ** 256n) invalidUserOperation();
   return cost.toString();
+}
+
+/** The canonical 0.9 address selects its EIP-712 hashing domain; retained deployments keep 0.7. */
+export function entryPointVersion(
+  address: string,
+): UserOperationDomainV07['entryPointVersion'] {
+  return address.toLowerCase() === '0x433709009b8330fda32311df1c2afa402ed8d009'
+    ? '0.9'
+    : '0.7';
 }

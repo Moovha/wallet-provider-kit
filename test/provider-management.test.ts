@@ -411,6 +411,7 @@ it('keeps other application revisions stable and denies pending authority after 
     id: first.id,
     expected_revision: 1,
     trust_agreement: 'First agreement',
+    managed_renewal: true,
   });
   const principal = await f.service.verifyCredentials(
     first.id,
@@ -418,6 +419,9 @@ it('keeps other application revisions stable and denies pending authority after 
     ['wallet:access'],
   );
   expect(application(onboarding.policy, principal).name).toBe('First');
+  expect(
+    application(onboarding.policy, principal).assertionTrust?.managedRenewal,
+  ).toBe(true);
   await f.store.transaction((s) => {
     s.requests = { pending: { caller: principal } as never };
   });
@@ -1127,6 +1131,34 @@ it('requires current operator authority and evidence for per-network execution, 
       defaults,
     ),
   ).toMatchObject({ revision: 3, enabled: false });
+  const enabledAgain = await f.service.saveExecution(
+    admin,
+    randomUUID(),
+    'base',
+    { expected_revision: 3, enabled: true, mainnet_confirmed: true },
+    defaults,
+  );
+  expect(enabledAgain.revision).toBe(4);
+  const previousAuthority = await f.store.transaction(
+    (state) => state.management!.provider.executionAuthorityRevisions!.base,
+  );
+  await f.service.saveExecution(
+    admin,
+    randomUUID(),
+    'base',
+    {
+      expected_revision: 4,
+      enabled: true,
+      mainnet_confirmed: true,
+      backendAcceptance: 'updated-evidence-reference',
+    },
+    defaults,
+  );
+  expect(
+    await f.store.transaction(
+      (state) => state.management!.provider.executionAuthorityRevisions!.base,
+    ),
+  ).toBe(previousAuthority);
 });
 
 it.each([

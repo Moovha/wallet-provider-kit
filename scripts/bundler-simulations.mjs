@@ -1,10 +1,15 @@
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 let viem;
+let privateKeyToAddress;
 try {
   viem = createRequire('/app/src/package.json')('viem');
+  ({ privateKeyToAddress } = createRequire('/app/src/package.json')(
+    'viem/accounts',
+  ));
 } catch {
   viem = createRequire(import.meta.url)('viem');
+  ({ privateKeyToAddress } = createRequire(import.meta.url)('viem/accounts'));
 }
 const {
   keccak256,
@@ -27,10 +32,16 @@ export const simulationAddresses = {
 };
 /** Temporary code exists only inside the bundler's read-only simulation calls. */
 export async function createBundlerSimulations(entryPoint) {
+  const version09 =
+    entryPoint.toLowerCase() === '0x433709009b8330fda32311df1c2afa402ed8d009';
   const definitions = [
     [
-      'EntryPointSimulations.sol/EntryPointSimulations07.json',
-      '0x27db06b5e7618014f7be515af0c82c6a15d1d599b23078da74c96432f99e25c0',
+      version09
+        ? 'EntryPointSimulations.sol/EntryPointSimulations09.json'
+        : 'EntryPointSimulations.sol/EntryPointSimulations07.json',
+      version09
+        ? '0xa4d1fdb368b81ae04e3a044503547fc20e5131ace6f9a2a891bcbf5ee3c50f68'
+        : '0x27db06b5e7618014f7be515af0c82c6a15d1d599b23078da74c96432f99e25c0',
     ],
     [
       'PimlicoSimulations.sol/PimlicoSimulations.json',
@@ -54,14 +65,33 @@ export async function createBundlerSimulations(entryPoint) {
     opcode: 'CREATE',
   });
   const immutables = contracts[0].deployedBytecode.immutableReferences;
-  for (const [id, value] of [
-    ['2160', creator],
-    ['3803', simulationAddresses.entryPoint],
-  ]) {
-    if (
-      !Array.isArray(immutables[id]) ||
-      immutables[id].length !== (id === '2160' ? 2 : 10)
-    )
+  // Artifact hashes fix these compiler IDs. Empty EIP-712 caches force the domain
+  // separator to use the actual chain and EntryPoint during delegate simulation.
+  const shortString = (hex, length) =>
+    '0x' + hex.padEnd(62, '0') + length.toString(16).padStart(2, '0');
+  const replacements = version09
+    ? {
+        2569: '0x' + '00'.repeat(32),
+        2571: '0x' + '00'.repeat(32),
+        2573: '0x' + '00'.repeat(32),
+        2575: keccak256('0x45524334333337'),
+        2577: keccak256('0x31'),
+        2580: shortString('45524334333337', 7),
+        2583: shortString('31', 1),
+        8598: pad(simulationAddresses.entryPoint, { size: 32 }),
+      }
+    : {
+        2160: pad(creator, { size: 32 }),
+        3803: pad(simulationAddresses.entryPoint, { size: 32 }),
+      };
+  if (
+    Object.keys(immutables).sort().join(',') !==
+    Object.keys(replacements).sort().join(',')
+  )
+    throw Error('Simulation immutable mismatch');
+  for (const [id, value] of Object.entries(replacements)) {
+    const count = id === '3803' || id === '8598' ? 10 : id === '2160' ? 2 : 1;
+    if (!Array.isArray(immutables[id]) || immutables[id].length !== count)
       throw Error('Simulation immutable mismatch');
     for (const { start, length } of immutables[id]) {
       if (
@@ -79,7 +109,9 @@ export async function createBundlerSimulations(entryPoint) {
   return {
     configuration: {
       'deploy-simulations-contract': false,
-      'entrypoint-simulation-contract-v7': simulationAddresses.entryPoint,
+      [version09
+        ? 'entrypoint-simulation-contract-v9'
+        : 'entrypoint-simulation-contract-v7']: simulationAddresses.entryPoint,
       'pimlico-simulation-contract': simulationAddresses.wrapper,
     },
     codeAt(address) {
@@ -156,11 +188,17 @@ const entryPointVerificationAbi = parseAbi([
   'function handleOps((address sender,uint256 nonce,bytes initCode,bytes callData,bytes32 accountGasLimits,uint256 preVerificationGas,bytes32 gasFees,bytes paymasterAndData,bytes signature)[] ops,address beneficiary)',
   'error FailedOp(uint256 opIndex,string reason)',
 ]);
+export class NativeEstimateFundingError extends Error {
+  constructor() {
+    super('Paymaster deposit too low');
+  }
+}
 /** Bound unsigned validation and execution estimates against deployed contracts before any real signature exists. */
 export async function estimateNativeUserOperationGas({
   operation,
   estimate,
   entryPoint,
+  executorKey,
   request,
 }) {
   const quantity = (value) => {
@@ -202,7 +240,11 @@ export async function estimateNativeUserOperationGas({
     };
     const result = await request('eth_call', [
       {
-        from: operation.sender,
+        from:
+          entryPoint.toLowerCase() ===
+          '0x433709009b8330fda32311df1c2afa402ed8d009'
+            ? privateKeyToAddress(executorKey)
+            : operation.sender,
         to: entryPoint,
         gas: '0x5b8d80',
         value: '0x0',
@@ -227,6 +269,8 @@ export async function estimateNativeUserOperationGas({
     if (failure.errorName !== 'FailedOp' || failure.args[0] !== 0n)
       throw Error('Unclassified EntryPoint estimate');
     const code = failure.args[1].slice(0, 4);
+    if (failure.args[1] === 'AA31 paymaster deposit too low')
+      throw new NativeEstimateFundingError();
     if (code === 'AA24') return true;
     if (code === 'AA26' || code === 'AA23') return false;
     throw Error('EntryPoint estimate unavailable');

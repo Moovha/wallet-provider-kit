@@ -31,19 +31,50 @@ export class InfrastructureFundingUnavailable extends WalletProviderError {
     );
   }
 }
+export function fixedExecutorRefills(
+  balances: readonly bigint[],
+  target: bigint,
+  watermark: number,
+) {
+  return balances.map((balance) =>
+    balance * 10000n < target * BigInt(watermark) ? target - balance : 0n,
+  );
+}
+
+/** Distribute one approved bundler allocation by bringing the lower balance up first. */
+export function splitExecutorRefill(
+  amount: bigint,
+  balances: readonly bigint[],
+) {
+  if (balances.length === 1) return [amount];
+  const lower = balances[0] <= balances[1] ? 0 : 1;
+  const difference = balances[1 - lower] - balances[lower];
+  const first = amount < difference ? amount : difference;
+  const remainder = amount - first;
+  const lowerShare = first + (remainder + 1n) / 2n;
+  return lower === 0
+    ? [lowerShare, amount - lowerShare]
+    : [amount - lowerShare, lowerShare];
+}
+
 /** Principal feasibility only; exact fee reserves and durable authority remain mandatory at dispatch. */
 export function infrastructureFundingPlan(
   input: {
     deposit: bigint;
     depositTarget: bigint;
-    executor: bigint;
+    executor: bigint | readonly bigint[];
     executorTarget: bigint;
     funding: bigint;
     allowance: bigint;
   },
   lowWatermarkBps = 10000,
 ) {
-  if (Object.values(input).some((value) => value < 0n))
+  const { executor: supplied, ...terms } = input;
+  const executors = typeof supplied === 'bigint' ? [supplied] : supplied;
+  if (
+    !executors.length ||
+    [...Object.values(terms), ...executors].some((value) => value < 0n)
+  )
     throw new WalletProviderError('wallet_provider_configuration');
   if (
     !Number.isInteger(lowWatermarkBps) ||
@@ -55,10 +86,11 @@ export function infrastructureFundingPlan(
     input.deposit * 10000n < input.depositTarget * BigInt(lowWatermarkBps)
       ? input.depositTarget - input.deposit
       : 0n;
-  const executor =
-    input.executor * 10000n < input.executorTarget * BigInt(lowWatermarkBps)
-      ? input.executorTarget - input.executor
-      : 0n;
+  const executor = fixedExecutorRefills(
+    executors,
+    input.executorTarget,
+    lowWatermarkBps,
+  ).reduce((sum, amount) => sum + amount, 0n);
   const principal = deposit + executor;
   const status: FundingState =
     principal === 0n

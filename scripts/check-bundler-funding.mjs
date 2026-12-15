@@ -34,7 +34,8 @@ Object.assign(worker, {
     executorGasMultiplier: 105n,
     utilityWalletAddress: '0x' + '3'.repeat(40),
     publicClient: {
-      readContract: async () => {
+      readContract: async ({ functionName }) => {
+        if (functionName === 'getNonce') return 0n;
         reads++;
         return balance;
       },
@@ -60,9 +61,9 @@ Object.assign(worker, {
     dumpOutstanding: async () => [...pending.values()],
   },
 });
-const process = () =>
+const selectBundle = () =>
   worker.process({ maxGasLimit: 6000000n, entryPoint, maxBundleCount: 1 });
-const first = await process();
+const first = await selectBundle();
 assert.equal(first.length, 1);
 assert.equal(first[0].userOps.length, 5);
 assert.equal(pending.size, 3);
@@ -89,12 +90,12 @@ assert.equal(
   15000000n,
 );
 balance = 0n;
-const unavailable = await process();
+const unavailable = await selectBundle();
 assert.equal(unavailable.length, 0);
 assert.equal(pending.size, 3);
 assert.equal(processing.size, 5);
 const before = reads;
-await process();
+await selectBundle();
 assert.equal(reads, before);
 for (const op of pending.values()) assert.equal(op.submissionAttempts, 0);
 console.log(
@@ -118,7 +119,7 @@ for (const info of pending.values())
       .toString(16)
       .padStart(12, '0') +
     '11'.repeat(65);
-assert.equal((await process()).length, 0);
+assert.equal((await selectBundle()).length, 0);
 assert.equal(pending.size, 0);
 assert.equal(processing.size, 5);
 console.log(
@@ -130,12 +131,44 @@ console.log(
 
 const { ExecutorManager } =
   await import('/app/src/esm/executor/executorManager.js');
+const { createRequire } = await import('node:module');
+const { randomUUID } = await import('node:crypto');
+const { createRedisSenderManager } =
+  await import('/app/src/esm/executor/senderManager/createRedisSenderManager.js');
+const wallet = { address: '0x' + '5'.repeat(40) };
+const logger = { info() {}, trace() {}, warn() {}, error() {} };
+const gauge = { set() {} };
+assert.match(
+  process.env.BUNDLER_REDIS_URL ?? '',
+  /^redis:\/\/(bundler-store|127\.0\.0\.1):6379$/,
+);
+const poolConfig = {
+  safeMode: false,
+  executorPrivateKeys: [wallet],
+  redisKeyPrefix: 'offline-funding-' + randomUUID(),
+  chainId: 84532,
+  entrypoints: [entryPoint],
+  redisEndpoint: process.env.BUNDLER_REDIS_URL,
+  getLogger: () => logger,
+  publicClient: {
+    async getTransactionCount() {
+      return 0;
+    },
+  },
+};
+const manager = await createRedisSenderManager({
+  config: poolConfig,
+  metrics: { walletsTotal: gauge, walletsAvailable: gauge },
+  redisEndpoint: poolConfig.redisEndpoint,
+});
+const { initializePrivateProcessing } =
+  await import('/app/bundler-recovery.mjs');
+await initializePrivateProcessing(poolConfig);
 let release;
 const executorGate = new Promise((resolve) => {
   release = resolve;
 });
 const events = [];
-const wallet = { address: '0x' + '5'.repeat(40) };
 let queued = 1;
 const scheduler = Object.create(ExecutorManager.prototype);
 Object.assign(scheduler, {
@@ -146,15 +179,17 @@ Object.assign(scheduler, {
     minBundleInterval: 25,
     maxBundleInterval: 100,
     entrypoints: [entryPoint],
-    redisKeyPrefix: 'offline',
-    chainId: 84532,
+    ...poolConfig,
   },
   redisBlockCache: {
     redis: {
       zcard: async (key) => {
         assert.equal(
           key,
-          'offline:84532:' + entryPoint + ':outstanding:ready-queue',
+          poolConfig.redisKeyPrefix +
+            ':84532:' +
+            entryPoint +
+            ':outstanding:ready-queue',
         );
         return queued;
       },
@@ -163,11 +198,13 @@ Object.assign(scheduler, {
   senderManager: {
     getWallet: async () => {
       events.push('wait_executor');
-      return executorGate;
+      await executorGate;
+      return manager.getWallet();
     },
     markWalletProcessed: async (value) => {
       assert.equal(value, wallet);
       events.push('release_executor');
+      await manager.markWalletProcessed(value);
     },
   },
   mempool: {
@@ -180,6 +217,7 @@ Object.assign(scheduler, {
   sendBundleToExecutor: async (_bundle, value) => {
     assert.equal(value, wallet);
     events.push('submit');
+    await manager.markWalletProcessed(value);
   },
 });
 const scheduled = scheduler.autoScalingBundling();
@@ -222,78 +260,21 @@ console.log(
   }),
 );
 
-const { readFile } = await import('node:fs/promises');
-const senderSource = await readFile(
-  '/app/src/esm/executor/senderManager/createRedisSenderManager.js',
-  'utf8',
-);
-const available = new Set([wallet.address]);
-globalThis[Symbol.for('wpk-offline-redis')] = class {
-  async eval() {
-    return [wallet.address];
-  }
-  async scard() {
-    return available.size;
-  }
-  async spop() {
-    const value = available.values().next().value ?? null;
-    if (value) available.delete(value);
-    return value;
-  }
-  async sadd(_key, address) {
-    available.add(address);
-    return 1;
-  }
-};
-const moduleUrl = (source) =>
-  'data:text/javascript;base64,' + Buffer.from(source).toString('base64');
-const patchedSender = senderSource
-  .replace(
-    '"ioredis"',
-    JSON.stringify(
-      moduleUrl('export default globalThis[Symbol.for("wpk-offline-redis")];'),
-    ),
-  )
-  .replace(
-    '"./index.js"',
-    JSON.stringify(
-      moduleUrl(
-        'export const getAvailableWallets = config => config.executorPrivateKeys;',
-      ),
-    ),
-  );
-const { createRedisSenderManager } = await import(moduleUrl(patchedSender));
-const logger = { info() {}, trace() {}, warn() {} };
-const gauge = { set() {} };
-const manager = await createRedisSenderManager({
-  config: {
-    executorPrivateKeys: [wallet],
-    redisKeyPrefix: 'offline',
-    chainId: 84532,
-    getLogger: () => logger,
-  },
-  metrics: { walletsTotal: gauge, walletsAvailable: gauge },
-  redisEndpoint: 'offline',
-});
-const acquisition = manager.getWallet();
-// Observe the exact point after the Redis pop resolves, before timer-based shutdown cleanup.
-await Promise.resolve();
+const acquired = await manager.getWallet();
+assert.equal(acquired, wallet);
 assert.deepEqual(manager.getActiveWallets(), [wallet]);
 await manager.markWalletProcessed(wallet);
-assert.equal(await acquisition, wallet);
-assert.equal(available.size, 1);
-delete globalThis[Symbol.for('wpk-offline-redis')];
+assert.deepEqual(manager.getActiveWallets(), []);
 console.log(
   JSON.stringify({
-    pinnedSenderAcquisitionPassed: true,
-    acquiredExecutorVisibleWithoutTimerDelay: true,
-    shutdownCanReleaseAcquiredExecutor: true,
+    pinnedDurableSenderAcquisitionPassed: true,
+    acquiredExecutorVisible: true,
+    acquiredExecutorReleased: true,
     externalRequests: 0,
   }),
 );
 
 // Exercise the pinned calculator: Ethereum has no OP Stack L1 fee oracle.
-const { createRequire } = await import('node:module');
 const { createPublicClient, custom } = createRequire('/app/src/package.json')(
   'viem',
 );
@@ -349,7 +330,7 @@ console.log(
 
 {
   const worker = Object.create(ExecutorManager.prototype),
-    wallet = { address: '0x' + '11'.repeat(20) },
+    acquiredWallet = await manager.getWallet(),
     counts = { fees: 0, nonce: 0, base: 0, submitted: 0, resubmitted: 0 },
     userOpBundle = {
       entryPoint: '0x' + '22'.repeat(20),
@@ -358,6 +339,7 @@ console.log(
     };
   Object.assign(worker, {
     config: {
+      ...poolConfig,
       publicClient: {
         async getTransactionCount() {
           counts.nonce++;
@@ -376,8 +358,8 @@ console.log(
       return 1n;
     },
     senderManager: {
-      getWallet: async () => wallet,
-      markWalletProcessed: async () => {},
+      getWallet: async () => acquiredWallet,
+      markWalletProcessed: async (value) => manager.markWalletProcessed(value),
     },
     mempool: {
       resubmitUserOps: async () => {
@@ -402,7 +384,7 @@ console.log(
     startWatchingBlocks() {},
     metrics: { bundlesSubmitted: { labels: () => ({ inc() {} }) } },
   });
-  await worker.sendBundleToExecutor(userOpBundle, wallet);
+  await worker.sendBundleToExecutor(userOpBundle, acquiredWallet);
   assert.deepEqual(counts, {
     fees: 4,
     nonce: 1,
@@ -418,3 +400,6 @@ console.log(
     }),
   );
 }
+
+// The isolated fixture owns its Redis connections; no provider process is involved.
+process.exit(0);

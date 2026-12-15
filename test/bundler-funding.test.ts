@@ -1,5 +1,6 @@
 import { expect, it, vi, afterEach } from 'vitest';
 import {
+  isPrivatePaymasterFundingRejection,
   requiredPaymasterPrefund,
   reservePaymasterPrefund,
 } from '../scripts/bundler-funding.mjs';
@@ -20,6 +21,36 @@ const operation = {
   maxFeePerGas: 1n,
 };
 afterEach(() => vi.useRealTimers());
+it('defers only a live sponsored operation rejected for the EntryPoint deposit', () => {
+  const now = BigInt(Math.floor(Date.now() / 1000));
+  const signature = (until: bigint) =>
+    '0x' +
+    '0'.repeat(12) +
+    until.toString(16).padStart(12, '0') +
+    '1'.repeat(130);
+  const reason = 'FailedOp(0, AA31 paymaster deposit too low)';
+  const userOp = { paymaster, signature: signature(now + 60n) };
+  expect(isPrivatePaymasterFundingRejection({ userOp, reason })).toBe(true);
+  expect(
+    isPrivatePaymasterFundingRejection({
+      userOp: { ...userOp, signature: signature(now - 1n) },
+      reason,
+    }),
+  ).toBe(false);
+  expect(
+    isPrivatePaymasterFundingRejection({
+      userOp: { ...userOp, paymaster: null },
+      reason,
+    }),
+  ).toBe(false);
+  expect(
+    isPrivatePaymasterFundingRejection({
+      userOp,
+      reason: 'FailedOpWithRevert(0, AA31 paymaster deposit too low, 0x)',
+    }),
+  ).toBe(false);
+});
+
 it('fits a cumulative bundle within one fresh deposit read and keeps deferred operations available for a later balance', async () => {
   const scope = {},
     balances: Record<string, bigint> = {},
@@ -101,9 +132,113 @@ it('isolates EntryPoints, paymasters and client scopes, and fails closed for mal
     requiredPaymasterPrefund({ ...operation, callGasLimit: 1n << 128n }),
   ).toThrow();
 });
+it('keeps an affordable successor queued behind an unfunded head and restores its prefund for other wallets', async () => {
+  vi.useFakeTimers();
+  const scope = {};
+  let balance = 40n;
+  const readBalance = vi.fn(async () => balance);
+  const readNonce = vi.fn(async () => 0n);
+  const head = {
+    ...operation,
+    sender: '0x' + '3'.repeat(40),
+    nonce: 0n,
+    maxFeePerGas: 2n,
+  };
+  const successor = { ...head, nonce: 1n, maxFeePerGas: 1n };
+  const balances: Record<string, bigint> = {};
+  const check = (userOp = head, budget = balances) =>
+    reservePaymasterPrefund({
+      scope,
+      entryPoint,
+      userOp,
+      balances: budget,
+      readBalance,
+      readNonce,
+    });
+  expect(await check()).toBe(false);
+  expect(await check(successor)).toBe(false);
+  expect(balances[paymaster]).toBe(40n);
+  expect(
+    await check({
+      ...successor,
+      sender: '0x' + '4'.repeat(40),
+      nonce: 0n,
+    }),
+  ).toBe(true);
+  expect(balances[paymaster]).toBe(10n);
+  balance = 150n;
+  await vi.advanceTimersByTimeAsync(2000);
+  const refilled: Record<string, bigint> = {};
+  expect(await check(head, refilled)).toBe(true);
+  expect(await check(successor, refilled)).toBe(true);
+  expect(refilled[paymaster]).toBe(60n);
+  expect(readNonce).toHaveBeenCalledTimes(3);
+});
+
+it('defers failed nonce reads with a bounded retry and keeps another client independent', async () => {
+  vi.useFakeTimers();
+  const scope = {};
+  const userOp = {
+    ...operation,
+    sender: '0x' + '3'.repeat(40),
+    nonce: 1n,
+  };
+  const readBalance = vi.fn(async () => 100n);
+  const readNonce = vi.fn(async () => {
+    throw Error('Offline nonce read failure');
+  });
+  const check = (
+    selectedScope: object,
+    selectedRead: () => Promise<bigint> = readNonce,
+    balances: Record<string, bigint> = {},
+  ) =>
+    reservePaymasterPrefund({
+      scope: selectedScope,
+      entryPoint,
+      userOp,
+      balances,
+      readBalance,
+      readNonce: selectedRead,
+    });
+  const balances: Record<string, bigint> = {};
+  expect(await check(scope, readNonce, balances)).toBe(false);
+  expect(balances[paymaster]).toBe(100n);
+  expect(await check(scope)).toBe(false);
+  expect(readNonce).toHaveBeenCalledOnce();
+  expect(
+    await check(
+      {},
+      vi.fn(async () => 1n),
+    ),
+  ).toBe(true);
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(await check(scope)).toBe(false);
+  expect(readNonce).toHaveBeenCalledTimes(2);
+});
+
+it('keeps nonce keys independent and rejects inconsistent chain counters without spending their prefund', async () => {
+  const scope = {};
+  const balances: Record<string, bigint> = {};
+  const sender = '0x' + '3'.repeat(40);
+  const check = (nonce: bigint, expected: bigint) =>
+    reservePaymasterPrefund({
+      scope,
+      entryPoint,
+      userOp: { ...operation, sender, nonce },
+      balances,
+      readBalance: async () => 150n,
+      readNonce: async () => expected,
+    });
+  expect(await check(0n, 0n)).toBe(true);
+  expect(await check(1n << 64n, 0n)).toBe(false);
+  expect(balances[paymaster]).toBe(120n);
+  expect(await check(2n << 64n, 2n << 64n)).toBe(true);
+  expect(await check((2n << 64n) + 1n, 0n)).toBe(true);
+  expect(balances[paymaster]).toBe(60n);
+});
 it('patches only the pinned trusted-pool selection branch and rejects already modified or unexpected source', () => {
   const source =
-    'class Mempool { async shouldSkip() { const {userOp}=userOpInfo; if (!this.config.safeMode) { return { skip: false, paymasterDeposit }; } return {skip:true}; } }';
+    'class Mempool { async shouldSkip() { const {userOp}=userOpInfo; if (!this.config.safeMode) { return { skip: false, paymasterDeposit }; } return {skip:true}; } process() { const unusedUserOps = [...poppedUserOps]; } }';
   const hash = createHash('sha256').update(source).digest('hex');
   const result = patchBundlerFunding(source, hash);
   expect(result).toContain(

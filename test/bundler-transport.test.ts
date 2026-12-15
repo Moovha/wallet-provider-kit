@@ -70,6 +70,54 @@ describe('fixed bundler transport', () => {
       expect(sends).toBe(1);
     },
   );
+  it.each([
+    'correlated',
+    'wrong-id',
+    'mixed-result',
+    'http-error',
+    'unsponsored',
+  ])('classifies a %s paymaster deposit rejection', async (mode) => {
+    const request = (async (_url, options) => {
+      const { method, id } = JSON.parse(String(options?.body));
+      if (method === 'eth_sendUserOperation')
+        return Response.json(
+          {
+            jsonrpc: '2.0',
+            id: mode === 'wrong-id' ? 'unrelated' : id,
+            error: { code: -32508, message: 'Paymaster deposit too low' },
+            ...(mode === 'mixed-result' ? { result: null } : {}),
+          },
+          { status: mode === 'http-error' ? 503 : 200 },
+        );
+      return Response.json({
+        jsonrpc: '2.0',
+        id,
+        result: method === 'eth_chainId' ? domain.chainId : [domain.entryPoint],
+      });
+    }) as typeof fetch;
+    const client = createBundlerClientV07(
+      configuration,
+      domain,
+      async () => 'Bearer offline',
+      request,
+    );
+    const sponsored = {
+      ...operation,
+      paymaster: '0x' + '22'.repeat(20),
+      paymasterData: '0x',
+      paymasterVerificationGasLimit: '0x1',
+      paymasterPostOpGasLimit: '0x1',
+    };
+    await expect(
+      client.send(
+        mode === 'unsponsored' ? operation : sponsored,
+        async () => {},
+      ),
+    ).rejects.toMatchObject({
+      code: 'wallet_provider_unavailable',
+      outcome: mode === 'correlated' ? 'not_dispatched' : 'unknown',
+    });
+  });
   it('checks fresh authority after readiness and before dispatch', async () => {
     let sends = 0;
     const request = (async (_url, options) => {

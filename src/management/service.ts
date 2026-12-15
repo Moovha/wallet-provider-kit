@@ -1,3 +1,10 @@
+import {
+  matchingRecords,
+  recordPage,
+  appendAudit,
+  revokeGrant,
+  getRecord,
+} from '../onboarding/records.js';
 import { providerNetwork, type ProviderNetwork } from '../networks.js';
 import {
   createHash,
@@ -64,6 +71,7 @@ export interface ManagementState {
     policyBinding?: (UserCheckSettings & { revision: number }) | null;
   };
   execution?: Partial<Record<ProviderNetwork, NetworkExecutionSetting>>;
+  executionAuthorityRevisions?: Partial<Record<ProviderNetwork, number>>;
   identities: Record<string, ManagedIdentity>;
 }
 const hash = (value: string) =>
@@ -103,7 +111,7 @@ export class ManagementService {
     if (!/^[A-Za-z0-9_-]{43,128}$/.test(claim)) invalid();
     await this.store.transaction((s) => {
       s.management ??= {};
-      const binding = s.deploymentBindings?.['service-v1'];
+      const binding = getRecord(s, 'deploymentBindings', 'service-v1');
       if (s.management.provider) {
         if (
           binding &&
@@ -134,7 +142,7 @@ export class ManagementService {
       if (state.claimed) deny();
       state.claimHash = hash(claim);
       state.claimExpiresAt = this.now() + 30 * 60_000;
-      s.audit.push({
+      appendAudit(s, {
         at: this.now(),
         event: 'installation_claim_renewed',
         resource: hash(state.installationId),
@@ -162,7 +170,7 @@ export class ManagementService {
         scopes: [...managementScopes],
       };
       state.identities[id] = identity;
-      s.audit.push({
+      appendAudit(s, {
         at: this.now(),
         event: 'administrator_recovered',
         resource: hash(id),
@@ -218,17 +226,19 @@ export class ManagementService {
       invalid();
     return this.store.transaction((state) => {
       this.assertOperator(principal, this.state(state));
-      const ids = Object.keys(state.verifiedUsers ?? {})
-        .sort()
-        .filter(
-          (id) =>
-            (!input.after || id > input.after) &&
-            (!input.application_id ||
-              state.verifiedUsers![id].clientId === input.application_id),
-        );
+      const ids = recordPage(
+        state,
+        'verifiedUsers',
+        input.after,
+        limit + 1,
+        input.application_id ? 'clientId' : undefined,
+        input.application_id,
+      );
       const page = ids.slice(0, limit);
       return {
-        users: page.map((id) => this.userSummary(state.verifiedUsers![id])),
+        users: page.map((id) =>
+          this.userSummary(getRecord(state, 'verifiedUsers', id)),
+        ),
         next_cursor: ids.length > limit ? page.at(-1)! : null,
       };
     });
@@ -253,7 +263,7 @@ export class ManagementService {
     if (!/^[a-f0-9]{64}$/.test(id)) invalid();
     const result = await this.store.transaction((state) => {
       this.assertOperator(principal, this.state(state));
-      const user = state.verifiedUsers?.[id];
+      const user = getRecord(state, 'verifiedUsers', id);
       if (!user) return null;
       return {
         ...this.userSummary(user),
@@ -262,7 +272,7 @@ export class ManagementService {
           reference: user.identity.reference,
           fields: { ...user.identity.fields },
         },
-        wallets: Object.values(state.accounts ?? {})
+        wallets: matchingRecords(state, 'accounts', '$walletPerson', id)
           .flatMap((account) => {
             const member = account.members?.[id];
             const role =
@@ -464,10 +474,10 @@ export class ManagementService {
           }
           for (const grant of Object.values(s.grants)) {
             if (grant.state !== 'revoked') revokedGrants++;
-            grant.state = 'revoked';
+            revokeGrant(s, grant, 'user_checks_tightened');
           }
         }
-        s.audit.push({
+        appendAudit(s, {
           at: this.now(),
           event: 'user_checks_updated',
           actor: hash(principal.clientId),
@@ -601,12 +611,22 @@ export class ManagementService {
         values.recoveryAcceptance !== before.recoveryAcceptance;
       const next = { ...values, revision: before.revision + (changed ? 1 : 0) };
       if (changed) {
+        const authorityRevision =
+          management.executionAuthorityRevisions?.[network] ?? before.revision;
+        (management.executionAuthorityRevisions ??= {})[network] =
+          authorityRevision + (values.enabled !== before.enabled ? 1 : 0);
         (management.execution ??= {})[network] = next;
-        state.audit.push({
+        appendAudit(state, {
           at: this.now(),
           event: 'network_execution_changed',
           resource: hash(network),
           revision: String(next.revision),
+          impact: {
+            invalidatedRequests: 0,
+            revokedGrants: 0,
+            authorityChanged: values.enabled !== before.enabled,
+            authorityRevision: management.executionAuthorityRevisions[network],
+          },
         });
       }
       commands[commandKey] = { hash: digest, result: next, at: this.now() };
@@ -683,7 +703,7 @@ export class ManagementService {
       };
       management.networkSettings = next;
       commands[commandKey] = { hash: digest, result: next, at: this.now() };
-      state.audit.push({
+      appendAudit(state, {
         at: this.now(),
         event: 'network_settings_saved',
         resource: hash(management.installationId),
@@ -725,7 +745,7 @@ export class ManagementService {
       state.claimed = true;
       state.claimHash = '';
       state.claimExpiresAt = 0;
-      s.audit.push({
+      appendAudit(s, {
         at: this.now(),
         event: 'installation_claimed',
         resource: hash(id),
@@ -803,7 +823,7 @@ export class ManagementService {
           scopes: [...managementScopes],
         };
         state.identities[id] = identity;
-        s.audit.push({
+        appendAudit(s, {
           at: this.now(),
           event: 'federated_administrator_registered',
           resource: hash(id),
@@ -814,7 +834,7 @@ export class ManagementService {
         state.claimed = true;
         state.claimHash = '';
         state.claimExpiresAt = 0;
-        s.audit.push({
+        appendAudit(s, {
           at: this.now(),
           event: 'installation_claimed',
           resource: hash(id),
@@ -842,6 +862,7 @@ export class ManagementService {
       expected_revision?: number;
       enabled?: boolean;
       trust_agreement?: string | null;
+      managed_renewal?: boolean;
       permissions?: ApplicationPolicy['permissions'];
       wallet_sharing?: Omit<
         import('../onboarding/types.js').WalletSharingPolicy,
@@ -929,6 +950,7 @@ export class ManagementService {
             deny();
           if (
             input.trust_agreement !== undefined ||
+            input.managed_renewal !== undefined ||
             input.permissions !== undefined ||
             input.wallet_sharing !== undefined
           )
@@ -944,7 +966,7 @@ export class ManagementService {
         }
         const previousEnabled = identity.enabled;
         const previousTrust = canonicalHash(
-          identity.policy?.assertionTrust ?? null,
+          identity.policy?.assertionTrust?.agreement ?? null,
         );
         const previousPermissions = [
           ...(identity.policy?.permissions ?? defaultPermissions),
@@ -977,6 +999,7 @@ export class ManagementService {
           }
           if (
             input.trust_agreement !== undefined ||
+            input.managed_renewal !== undefined ||
             input.permissions !== undefined
           ) {
             if (identity.role !== 'application') invalid();
@@ -994,7 +1017,17 @@ export class ManagementService {
                 : {}),
               permissions: input.permissions ??
                 identity.policy?.permissions ?? ['account:read'],
-              ...(agreement ? { assertionTrust: { agreement } } : {}),
+              ...(agreement
+                ? {
+                    assertionTrust: {
+                      agreement,
+                      managedRenewal:
+                        input.managed_renewal ??
+                        identity.policy?.assertionTrust?.managedRenewal ??
+                        false,
+                    },
+                  }
+                : {}),
             };
             if (agreement !== null && agreement !== undefined) {
               try {
@@ -1020,6 +1053,7 @@ export class ManagementService {
                     ![
                       'account:read',
                       'contracts:request',
+                      'orders:authorize',
                       'operations:request',
                       'members:manage',
                       'owners:manage',
@@ -1096,8 +1130,9 @@ export class ManagementService {
           // Existing tokens retain their issued scopes; additions do not expand them.
           if (
             identity.enabled !== previousEnabled ||
-            canonicalHash(identity.policy?.assertionTrust ?? null) !==
-              previousTrust ||
+            canonicalHash(
+              identity.policy?.assertionTrust?.agreement ?? null,
+            ) !== previousTrust ||
             previousScopes.some((scope) => !identity.scopes.includes(scope)) ||
             previousPermissions.some(
               (permission) =>
@@ -1116,7 +1151,7 @@ export class ManagementService {
         );
         const invalidatesGrants =
           identity.enabled !== previousEnabled ||
-          canonicalHash(identity.policy?.assertionTrust ?? null) !==
+          canonicalHash(identity.policy?.assertionTrust?.agreement ?? null) !==
             previousTrust ||
           removedPermissions.length > 0;
         const invalidatesSharing =
@@ -1128,17 +1163,21 @@ export class ManagementService {
           for (const request of Object.values(s.requests ?? {})) {
             if (
               (request.sharing?.sourceApplicationId === identity.id ||
-                s.accounts?.[request.accountId]?.members?.[
+                getRecord(s, 'accounts', request.accountId)?.members?.[
                   request.membership?.personId ?? ''
                 ]?.sourceSharing?.applicationId === identity.id) &&
               request.caller.issuer === this.issuer
             ) {
               if (!request.denied) invalidatedRequests.add(request.id);
               request.denied = true;
-              if (request.grantId && s.grants[request.grantId]) {
-                if (s.grants[request.grantId].state !== 'revoked')
+              if (request.grantId && getRecord(s, 'grants', request.grantId)) {
+                if (getRecord(s, 'grants', request.grantId).state !== 'revoked')
                   revokedGrants.add(request.grantId);
-                s.grants[request.grantId].state = 'revoked';
+                revokeGrant(
+                  s,
+                  getRecord(s, 'grants', request.grantId),
+                  'application_authority_changed',
+                );
               }
             }
           }
@@ -1161,9 +1200,9 @@ export class ManagementService {
             grant.caller.issuer === this.issuer
           ) {
             if (grant.state !== 'revoked') revokedGrants.add(grant.id);
-            grant.state = 'revoked';
+            revokeGrant(s, grant, 'application_authority_changed');
           }
-        s.audit.push({
+        appendAudit(s, {
           at: this.now(),
           event: 'management_authority_evaluated',
           actor: hash(principal.clientId),
@@ -1174,8 +1213,9 @@ export class ManagementService {
             revokedGrants: revokedGrants.size,
             removedPermissions,
             trustChanged:
-              canonicalHash(identity.policy?.assertionTrust ?? null) !==
-              previousTrust,
+              canonicalHash(
+                identity.policy?.assertionTrust?.agreement ?? null,
+              ) !== previousTrust,
             enabledChanged: identity.enabled !== previousEnabled,
             sharingChanged:
               previousSharing !==
@@ -1185,7 +1225,7 @@ export class ManagementService {
       }
       const result = structuredClone(publicIdentity(identity));
       commands[commandKey] = { hash: digest, result, at: this.now() };
-      s.audit.push({
+      appendAudit(s, {
         at: this.now(),
         event: 'management_identity_' + operation,
         resource: hash(identity.id),

@@ -78,3 +78,9 @@ export {
 } from './owner-policy.js';
 export type { SafeOwnerPolicy, SafeOwnerChange } from './owner-policy.js';
 export { SafeOwnerAdministration } from './owner-administration.js';
+
+export {
+  entryPointMigrationAction,
+  entryPointMigrationCallData,
+} from './entrypoint-migration.js';
+export type { EntryPointMigrationInput } from './entrypoint-migration.js';

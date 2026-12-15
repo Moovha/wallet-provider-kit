@@ -136,6 +136,14 @@ try {
   ]);
   await docker(['build', 'bundler'], 10 * 60 * 1000);
   await docker([
+    'up',
+    '--detach',
+    '--wait',
+    '--wait-timeout',
+    '120',
+    'bundler-store',
+  ]);
+  await docker([
     'run',
     '--rm',
     '--no-deps',

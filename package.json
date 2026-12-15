@@ -103,7 +103,8 @@
     "test:browser": "npm run build && playwright test --config test/browser/playwright.config.ts",
     "check:security-mutations": "node scripts/check-security-mutations.mjs",
     "test:integration": "vitest run --config test/integration.vitest.config.ts",
-    "prepare:integration": "node scripts/prepare-integration-contracts.mjs"
+    "prepare:integration": "node scripts/prepare-integration-contracts.mjs",
+    "test:soak": "vitest run --config test/soak.vitest.config.ts --silent=false"
   },
   "dependencies": {
     "@fastify/helmet": "13.2.0",
@@ -132,6 +133,7 @@
     "@types/oidc-provider": "9.12.1",
     "ajv-formats": "3.0.1",
     "mermaid": "12.2.0",
+    "mockttp": "4.6.5",
     "openapi-typescript": "7.13.0",
     "prettier": "3.9.10",
     "secretlint": "13.1.0",
@@ -166,10 +168,14 @@
   },
   "overrides": {
     "vitepress": {
-      "vite": "6.4.4"
+      "vite": "6.4.5"
     },
     "solc": {
       "tmp": "0.2.7"
-    }
+    },
+    "get-uri": {
+      "basic-ftp": "6.2.6"
+    },
+    "ws": "8.23.1"
   }
 }
